@@ -47,7 +47,7 @@ export function Toggle({
     <label className={`flex items-center justify-between gap-4 py-3 ${disabled ? "opacity-40" : "cursor-pointer"}`}>
       <span className="flex min-w-0 flex-col gap-0.5">
         <span className="text-[13.5px] font-medium text-ink/90">{label}</span>
-        {description && <span className="text-[12px] leading-snug text-ink/40">{description}</span>}
+        {description && <span className="text-[12px] leading-snug text-ink/65">{description}</span>}
       </span>
       {switchEl}
     </label>
@@ -87,7 +87,7 @@ export function Button({
 
 export function SectionHeading({ children }: { children: ReactNode }) {
   return (
-    <h2 className="mb-1 font-mono text-[11px] font-semibold uppercase tracking-[0.14em] text-accent/45">
+    <h2 className="mb-1 font-mono text-[11px] font-semibold uppercase tracking-[0.14em] text-ink/70">
       {children}
     </h2>
   );

@@ -3,7 +3,7 @@
 use std::sync::Arc;
 
 use serde::Serialize;
-use tauri::{command, AppHandle, Emitter};
+use tauri::{command, AppHandle};
 
 use crate::settings::{Settings, SettingsStore};
 
@@ -30,22 +30,9 @@ pub fn update_settings(
     app: AppHandle,
     store: tauri::State<'_, Arc<SettingsStore>>,
 ) -> Result<(), String> {
-    let old = store.get();
-    let applied = store.set(settings.clone(), rev)?;
-    if !applied {
-        // A newer patch already won; this one is stale and must not rebind
-        // the hotkey or broadcast — that would momentarily flip every
-        // window back to this call's older values.
-        return Ok(());
-    }
-    if settings.toggle_shortcut != old.toggle_shortcut {
-        crate::rebind_toggle(&app, &old.toggle_shortcut, &settings.toggle_shortcut)?;
-    }
-    // Broadcast to every window (palette + settings) so an accent/theme
-    // change repaints live instead of needing a reopen. See
-    // `applyAccent`/the `settings-changed` listener in App.tsx.
-    let _ = app.emit("supersearch://settings-changed", &settings);
-    Ok(())
+    let _ = store;
+    use tauri::Manager;
+    app.state::<crate::shortcuts::ShortcutRegistry>().save_settings(&app, settings, rev)
 }
 
 /// Result of validating a candidate global-shortcut accelerator.
@@ -55,11 +42,8 @@ pub struct ShortcutCheck {
     pub reason: Option<String>,
 }
 
-/// Validate a candidate accelerator *before* the settings UI commits it —
-/// reuses the exact same reserved-shortcut check `register_toggle` enforces
-/// on save, so the hotkey-capture control can warn the instant the user
-/// picks a combo macOS reserves for itself, instead of only finding out
-/// after `update_settings` rejects it.
+/// Validate reserved combinations before shortcut capture is committed.
+/// Full accelerator parsing and collision detection happen in the registry.
 #[command]
 pub fn validate_shortcut(shortcut: String) -> ShortcutCheck {
     if crate::is_reserved_macos_shortcut(&shortcut) {
@@ -75,20 +59,3 @@ pub fn validate_shortcut(shortcut: String) -> ShortcutCheck {
     }
 }
 
-/// Temporarily unregister the current global hotkey so the settings window
-/// can capture arbitrary keystrokes (including the currently-bound combo
-/// itself) while the user records a new one — otherwise the OS-level
-/// shortcut hook intercepts the keydown before it ever reaches the webview
-/// and the capture UI looks permanently stuck on "Listening…".
-#[command]
-pub fn suspend_toggle_shortcut(app: AppHandle, store: tauri::State<'_, Arc<SettingsStore>>) {
-    use tauri_plugin_global_shortcut::GlobalShortcutExt;
-    let _ = app.global_shortcut().unregister(store.get().toggle_shortcut.as_str());
-}
-
-/// Re-register the persisted toggle hotkey after a capture session ends
-/// (committed, cancelled, or the settings window closed mid-capture).
-#[command]
-pub fn resume_toggle_shortcut(app: AppHandle, store: tauri::State<'_, Arc<SettingsStore>>) -> Result<(), String> {
-    crate::register_toggle(&app, store.get().toggle_shortcut.as_str())
-}

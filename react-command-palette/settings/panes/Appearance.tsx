@@ -46,7 +46,7 @@ export function AppearancePane({
                 aria-pressed={activeTheme === t.id}
                 className={`flex items-center gap-2 rounded-lg border px-3.5 py-1.5 text-[12.5px] font-medium transition-colors ${
                   activeTheme === t.id
-                    ? "border-accent/50 bg-accent/[0.12] text-accent"
+                    ? "border-accent/50 bg-accent/[0.12] text-ink"
                     : "border-ink/[0.1] bg-ink/[0.05] text-ink/75 hover:bg-ink/[0.08] hover:text-ink/95"
                 }`}
               >
@@ -125,7 +125,7 @@ export function AppearancePane({
             </span>
             <div className="flex min-w-0 flex-col">
               <span className="truncate text-[14px] font-medium text-ink/90">Apple Music</span>
-              <span className="truncate text-[12px] text-ink/40">/Applications/Apple Music.app</span>
+              <span className="truncate text-[12px] text-ink/65">/Applications/Apple Music.app</span>
             </div>
             <kbd
               className="ml-auto rounded-md border px-1.5 py-0.5 font-mono text-[11px]"

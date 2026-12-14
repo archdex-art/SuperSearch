@@ -24,11 +24,6 @@ const ACTION_TIMEOUT: Duration = Duration::from_secs(15);
 #[derive(Debug, Clone, Deserialize)]
 pub struct ExecuteActionRequest {
     pub action_id: String,
-    /// Whether the caller held a modifier key (e.g. ⌘) when triggering the
-    /// action. Part of the IPC contract; reserved for alternate-execution
-    /// behavior (open-in-background, reveal-in-Finder) — not yet branched on.
-    #[allow(dead_code)]
-    pub with_meta: bool,
 }
 
 /// Structured result returned to the frontend after execution.
@@ -72,7 +67,7 @@ pub async fn execute_action(
 
 /// The actual (blocking, OS-touching) action pipeline. See `execute_action`'s
 /// doc comment for why this is offloaded to a blocking thread.
-fn run_action(
+pub(crate) fn run_action(
     request: ExecuteActionRequest,
     agent: &AgentController,
     boot_instant: Instant,
@@ -123,7 +118,7 @@ fn run_action(
         ExecuteActionResponse {
             action_id: action_id.to_string(),
             acknowledged: true,
-            success: true,
+            success: agent_response.success,
             title: agent_response.intent.clone(),
             category: "Agent".into(),
             detail: agent_response.summary.clone(),

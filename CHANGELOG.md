@@ -7,6 +7,15 @@ and their published installers.
 ## [Unreleased]
 
 ### Added
+- Inline selected-result suggestions with Tab autofill, arrow-key selection, and preserved focus navigation when no completion is available.
+- Inline arithmetic answers in a compact search bar, with precedence, powers, parentheses, percentages, and safe non-executable parsing.
+- Right-aligned **Open in Calculator** action transfers and evaluates the current expression in macOS Calculator, preserving arithmetic precedence without changing the clipboard; permission failures are reported.
+- Removed the colored search-input focus outline; other keyboard controls retain visible focus indicators.
+- Launcher home with favorites, recently used commands, application suggestions, and Settings.
+- Durable aliases, per-command global shortcuts, optional details, history controls, and a Commands settings pane.
+- Searchable keyboard action menu with native launch, Reveal in Finder, and Copy Path actions.
+- Neutral launcher styling, native application icons, and shared shortcut capture with transactional persistence.
+- Guards against stale-query execution, duplicate Return dispatch, IME submission, and held native shortcut repeats.
 - **V8 Extension Runtime (v1.0 Architecture):** Transitioned from Wasmtime/WASM plugins to isolated V8 execution via `deno_core`. Extends the platform to securely execute React/TypeScript plugins within strict memory and CPU watchdogs.
 - **Zero-Copy MessagePack IPC:** Created the `supersearch_ipc` fast API bridge binding Rust and V8, allowing extensions to push UI tree definitions natively to the Host.
 - **Custom React Reconciler:** Scaffolds the `@supersearch/reconciler` allowing extension developers to use standard React hooks mapped to Rust UI components.

@@ -88,6 +88,19 @@ prompt you for Accessibility access.
 
 ## ⌨️ Usage Guide
 
+### Launcher customization (unreleased)
+
+The launcher opens to Favorites, Recently Used, and Suggestions. Press **⌘ K**
+on a result for actions; **⌘ ,** opens Settings. Pin commands, assign exact-match
+aliases, and record per-command global shortcuts in **Settings → Commands**.
+Details are optional; **Settings → General** controls history recording and
+clearing. App/file results offer **Reveal in Finder** and **Copy Path**.
+Arithmetic expressions such as `1+1` show their answer inline in a compact bar.
+
+This implements the daily launcher workflow, not full Raycast feature parity.
+Clipboard history, snippets, quicklinks, and window-management
+workflows remain separate work. See [usage](docs/usage.md).
+
 ### 1. Unified Search
 Press **⌥ Space (Option+Space)** anywhere to summon the palette, then just start typing — it fuzzy-matches system settings (`Sleep`, `Empty Trash`), Applications (`Spotify`, `Xcode`), and local files. Press the hotkey again, hit **Esc**, or click away to dismiss it (Spotlight-style). SuperSearch runs as a menu-bar/accessory app with no Dock icon and floats over full-screen apps.
 

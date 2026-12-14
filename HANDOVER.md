@@ -5,6 +5,21 @@
 
 This document serves as the absolute source of truth for the current state of the SuperSearch Extension Platform. It details the frozen architecture, the exact implementation progress, accumulated technical debt, and the immediate next steps required to reach Beta.
 
+## Launcher work (unreleased)
+
+The launcher now owns durable customization in `src-tauri/src/launcher.rs`,
+native binding transactions in `shortcuts.rs`, and shared OS actions in
+`launcher_actions.rs`. React palette and Settings consume semantic IPC mutations;
+do not introduce whole-document preference writes from individual windows.
+The extension platform described below is not completed by this launcher work.
+
+Verification: application/runtime tests, frontend production build, browser
+launcher/customization checks, and an isolated native command smoke run.
+Native visual/fullscreen/hotkey-dispatch acceptance remains unverified: desktop
+capture returned black during automation. Do not treat successful registration
+as proof of interactive hotkey dispatch.
+
+
 ---
 
 ## 1. Project Vision & Architecture (Frozen v1.0)

@@ -9,13 +9,13 @@
 //! | Windows  | `%ProgramFiles%` + Start Menu       | `where /r`        |
 
 use std::process::Command;
-use std::sync::OnceLock;
+use std::sync::LazyLock;
 use tracing::debug;
 
 use super::search::SearchResult;
 
-/// Cached application list (loaded once on first search).
-static APP_CACHE: OnceLock<Vec<AppEntry>> = OnceLock::new();
+/// Shared application index; only home/catalog requests refresh it.
+static APP_CACHE: LazyLock<parking_lot::RwLock<Vec<AppEntry>>> = LazyLock::new(|| parking_lot::RwLock::new(load_applications()));
 
 #[derive(Debug, Clone)]
 struct AppEntry {
@@ -27,7 +27,7 @@ struct AppEntry {
 
 /// Search installed applications by name.
 pub fn search_applications(query: &str) -> Vec<SearchResult> {
-    let apps = APP_CACHE.get_or_init(load_applications);
+    let apps = APP_CACHE.read();
     let q = query.to_lowercase();
 
     let mut results: Vec<SearchResult> = apps
@@ -61,6 +61,32 @@ pub fn search_applications(query: &str) -> Vec<SearchResult> {
     results.sort_by(|a, b| b.score.partial_cmp(&a.score).unwrap_or(std::cmp::Ordering::Equal));
     results.truncate(8);
     results
+}
+
+pub fn refresh_applications() {
+    if let Some(mut apps) = APP_CACHE.try_write() { *apps = load_applications(); }
+}
+
+pub fn installed_applications() -> Vec<SearchResult> {
+    APP_CACHE.read().iter().map(|app| SearchResult {
+        id: format!("app:{}", app.path), title: app.name.clone(), subtitle: app.path.clone(),
+        category: "Application".into(), score: 1.0, ..Default::default()
+    }).collect()
+}
+
+pub fn resolve_command(id: &str) -> Result<SearchResult, String> {
+    if id.is_empty() || id.len() > 4096 { return Err("Invalid command identity".into()); }
+    if id == "launcher:settings" {
+        return Ok(SearchResult { id: id.into(), title: "Open Settings".into(), subtitle: "Customize SuperSearch".into(), category: "Command".into(), score: 1.0, ..Default::default() });
+    }
+    if let Some(path) = id.strip_prefix("app:").or_else(|| id.strip_prefix("file:")) {
+        let p = std::path::Path::new(path);
+        if !p.is_absolute() || !p.exists() { return Err(format!("Target unavailable: {path}")); }
+        let app = id.starts_with("app:");
+        let title = if app { p.file_stem() } else { p.file_name() }.unwrap_or_default().to_string_lossy().into_owned();
+        return Ok(SearchResult { id: id.into(), title, subtitle: path.into(), category: if app { "Application" } else if p.is_dir() { "Folder" } else { "File" }.into(), score: 1.0, ..Default::default() });
+    }
+    system_commands().into_iter().find(|r| r.id == id).ok_or_else(|| "Command unavailable".into())
 }
 
 /// Search files with the fastest available indexed search tool.
