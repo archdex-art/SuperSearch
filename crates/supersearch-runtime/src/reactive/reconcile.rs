@@ -102,10 +102,9 @@ impl ReconciliationEngine {
     where
         F: Fn(NodeId, &[u8]) -> bool,
     {
-        let deltas: Vec<FastPathDelta> = self.pending.drain(..).collect();
-        let mut results = Vec::with_capacity(deltas.len());
+        let mut results = Vec::with_capacity(self.pending.len());
 
-        for delta in deltas {
+        for delta in self.pending.drain(..) {
             let start = Instant::now();
 
             // Propagate the signal change through the canonical graph.

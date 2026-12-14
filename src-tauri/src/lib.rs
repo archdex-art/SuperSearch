@@ -6,6 +6,10 @@
 pub mod state;
 pub mod settings;
 pub mod commands;
+pub mod launcher;
+pub mod launcher_actions;
+pub mod shortcuts;
+pub mod app_icons;
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
@@ -13,7 +17,6 @@ use std::time::Instant;
 use tracing::{error, info, warn};
 
 use tauri::{Emitter, Manager};
-use tauri_plugin_global_shortcut::{GlobalShortcutExt, ShortcutState};
 
 use supersearch_runtime::extension::ExtensionRegistry;
 use supersearch_runtime::kernel::runtime::{RuntimeKernel, KernelConfig};
@@ -425,31 +428,6 @@ pub(crate) fn is_reserved_macos_shortcut(_shortcut: &str) -> bool {
     false
 }
 
-/// Register `shortcut` as the global summon/dismiss hotkey (fires on key-down).
-pub(crate) fn register_toggle(app: &tauri::AppHandle, shortcut: &str) -> Result<(), String> {
-    if is_reserved_macos_shortcut(shortcut) {
-        return Err(format!(
-            "\"{shortcut}\" is reserved by macOS for switching input sources \
-             (System Settings → Keyboard → Keyboard Shortcuts → Input Sources) — \
-             a third-party global shortcut can't reliably win that race and will \
-             trigger inconsistently. Pick a different combo, or free up the \
-             reserved one there."
-        ));
-    }
-    app.global_shortcut()
-        .on_shortcut(shortcut, |app, _shortcut, event| {
-            if event.state == ShortcutState::Pressed {
-                toggle_palette(app);
-            }
-        })
-        .map_err(|e| e.to_string())
-}
-
-/// Atomically swap the global hotkey when the user rebinds it in settings.
-pub(crate) fn rebind_toggle(app: &tauri::AppHandle, old: &str, new: &str) -> Result<(), String> {
-    let _ = app.global_shortcut().unregister(old);
-    register_toggle(app, new)
-}
 
 /// Switch the app to a normal, Dock-visible activation policy. Called while
 /// the settings window is open — the palette itself stays an accessory
@@ -608,10 +586,21 @@ pub fn run() {
             commands::settings::get_settings,
             commands::settings::update_settings,
             commands::settings::validate_shortcut,
-            commands::settings::suspend_toggle_shortcut,
-            commands::settings::resume_toggle_shortcut,
             commands::journal::get_journal_summary,
             commands::updater::check_for_updates,
+            commands::launcher::get_launcher_state,
+            commands::launcher::update_launcher,
+            commands::launcher::reset_launcher,
+            commands::launcher::list_launcher_commands,
+            commands::launcher::execute_launcher_action,
+            commands::calculator::open_calculator,
+            shortcuts::get_shortcut_status,
+            shortcuts::set_command_shortcut,
+            shortcuts::begin_shortcut_capture,
+            shortcuts::end_shortcut_capture,
+            shortcuts::get_launcher_notice,
+            shortcuts::acknowledge_launcher_notice,
+            app_icons::get_application_icon,
         ]);
 
     // Auto-update is opt-in (off by default). The updater plugin eagerly
@@ -625,6 +614,11 @@ pub fn run() {
         // Spotlight-style dismiss: hide the palette when it loses focus
         // (e.g. the user clicks another app), if enabled in settings.
         .on_window_event(|window, event| {
+            if matches!(event, tauri::WindowEvent::Destroyed | tauri::WindowEvent::Focused(false)) {
+                if let Some(registry) = window.app_handle().try_state::<shortcuts::ShortcutRegistry>() {
+                    let _ = registry.end_capture(window.app_handle(), window.label(), None);
+                }
+            }
             if let tauri::WindowEvent::Focused(false) = event {
                 if window.label() == "main" {
                     let hide_on_blur = window
@@ -674,66 +668,12 @@ pub fn run() {
 
             // Load persisted settings (hotkey, hide-on-blur, theme).
             let settings_store = Arc::new(SettingsStore::load(data_dir.clone()));
-            let settings = settings_store.get();
+            app.manage(Arc::new(launcher::LauncherStore::load(data_dir.clone())));
+            app.manage(shortcuts::ShortcutRegistry::default());
+            app.manage(app_icons::AppIconCache::default());
             app.manage(settings_store.clone());
 
-            // Register the global summon/dismiss hotkey from settings.
-            //
-            // Retry the *same* shortcut a few times with a short backoff
-            // before giving up on it: a hotkey a process just released (an
-            // old duplicate instance killed via `single_instance`, or a
-            // `cargo tauri dev` restart cycle) isn't always immediately
-            // available to the next registrant — macOS can take a moment to
-            // tear down the previous Carbon `RegisterEventHotKey` binding.
-            // Retrying beats declaring the app hotkey-less on a transient
-            // failure — the previous version only ever fell back to the
-            // *default* shortcut, and only when the configured one already
-            // differed from it, so a transient failure on an
-            // already-default configuration (the common case) silently left
-            // the app with no working hotkey at all until the next restart.
-            //
-            // A shortcut macOS itself reserves (e.g. Control+Space for
-            // input-source switching) is refused by `register_toggle`
-            // outright rather than accepted and left to flake — retrying
-            // that is pointless, so fall back to the built-in default and
-            // persist the correction so this self-heals without needing a
-            // settings UI.
-            const HOTKEY_RETRY_ATTEMPTS: u32 = 3;
-            const HOTKEY_RETRY_DELAY: std::time::Duration = std::time::Duration::from_millis(200);
-            let mut result = register_toggle(&handle, &settings.toggle_shortcut);
-            for attempt in 1..HOTKEY_RETRY_ATTEMPTS {
-                if result.is_ok() {
-                    break;
-                }
-                warn!(
-                    attempt,
-                    error = ?result.as_ref().err(),
-                    shortcut = %settings.toggle_shortcut,
-                    "Global shortcut registration failed, retrying"
-                );
-                std::thread::sleep(HOTKEY_RETRY_DELAY);
-                result = register_toggle(&handle, &settings.toggle_shortcut);
-            }
-            match result {
-                Ok(()) => info!(shortcut = %settings.toggle_shortcut, "Global toggle shortcut registered"),
-                Err(e) => {
-                    error!(error = %e, shortcut = %settings.toggle_shortcut, "Failed to register global shortcut after retries");
-                    if settings.toggle_shortcut != settings::DEFAULT_TOGGLE_SHORTCUT {
-                        match register_toggle(&handle, settings::DEFAULT_TOGGLE_SHORTCUT) {
-                            Ok(()) => {
-                                warn!(
-                                    fallback = settings::DEFAULT_TOGGLE_SHORTCUT,
-                                    "Registered the default shortcut instead and persisted the correction"
-                                );
-                                let mut corrected = settings.clone();
-                                corrected.toggle_shortcut = settings::DEFAULT_TOGGLE_SHORTCUT.into();
-                                let _ = settings_store.force_set(corrected);
-                            }
-                            Err(e2) => error!(error = %e2, "Fallback shortcut registration also failed"),
-                        }
-                    }
-                }
-            }
+            app.state::<shortcuts::ShortcutRegistry>().initialize(&handle);
 
             // Make the palette overlay the *active* Space instead of living on
             // its own desktop. Without CanJoinAllSpaces (set via this call),

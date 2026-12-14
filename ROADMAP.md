@@ -6,6 +6,20 @@ shipped from what's scaffolded, and doesn't promise dates for open-source,
 spare-time work. Priorities shift; open an issue if you want to argue for
 reordering something.
 
+## Implemented, unreleased: daily launcher
+
+- Favorites/recent/suggested home, exact aliases, per-command shortcuts.
+- Searchable contextual actions, optional details, Commands settings.
+- Native app icons and neutral keyboard-first launcher styling.
+- Durable preference transactions and shared shortcut capture.
+- Inline arithmetic results in a compact search bar.
+
+Full Raycast parity is not claimed. Clipboard history, snippets,
+quicklinks, window management, and extension-runtime completion remain separate
+scopes. Native fullscreen/focus interaction still needs an interactive desktop
+acceptance pass; automated native command smoke checks do not cover it.
+
+
 ## Shipped (v0.1.x)
 
 - Cross-platform OS automation behind a single Platform Abstraction Layer

@@ -35,6 +35,8 @@ pub struct SearchResult {
     /// isolate (`launch_extension`) rather than `execute_extension_action`.
     #[serde(default)]
     pub is_js: bool,
+    pub home_section: Option<String>,
+    pub icon_path: Option<String>,
 }
 
 /// Execute a unified search query across all indexes.
@@ -57,10 +59,26 @@ pub async fn search_query(
     query: String,
     state: tauri::State<'_, AppState>,
     registry: tauri::State<'_, Arc<ExtensionRegistry>>,
+    launcher: tauri::State<'_, Arc<crate::launcher::LauncherStore>>,
 ) -> Result<Vec<SearchResult>, String> {
     let agent = state.agent.clone();
     let registry = registry.inner().clone();
-    tokio::task::spawn_blocking(move || run_search(query, &agent, &registry))
+    let snapshot = launcher.snapshot();
+    tokio::task::spawn_blocking(move || {
+        let q = query.trim().to_lowercase();
+        if q.is_empty() {
+            system_search::refresh_applications();
+            return super::launcher::home_results(&snapshot);
+        }
+        let alias_id = snapshot.document.records.values().find(|r| r.alias.as_deref() == Some(q.as_str())).map(|r| r.id.clone());
+        let mut results = run_search(query, &agent, &registry);
+        if let Some(id) = &alias_id {
+            if let Ok(row) = system_search::resolve_command(id) { results.push(row); }
+        }
+        super::launcher::rank_results(&mut results, alias_id.as_deref(), &snapshot);
+        results.truncate(12);
+        results
+    })
         .await
         .map_err(|e| format!("search task panicked: {e}"))
 }
@@ -100,13 +118,13 @@ fn run_search(query: String, agent: &AgentController, registry: &ExtensionRegist
         let title_lower = cmd.title.to_lowercase();
         let subtitle_lower = cmd.subtitle.to_lowercase();
 
-        if title_lower.contains(q) {
+        if title_lower.contains(&q_lower) {
             cmd.score = 0.85;
             results.push(cmd);
-        } else if subtitle_lower.contains(q) {
+        } else if subtitle_lower.contains(&q_lower) {
             cmd.score = 0.5;
             results.push(cmd);
-        } else if q.chars().all(|c| title_lower.contains(c)) {
+        } else if q_lower.chars().all(|c| title_lower.contains(c)) {
             cmd.score = 0.25;
             results.push(cmd);
         }
@@ -133,7 +151,6 @@ fn run_search(query: String, agent: &AgentController, registry: &ExtensionRegist
 
     // Sort by score descending.
     results.sort_by(|a, b| b.score.partial_cmp(&a.score).unwrap_or(std::cmp::Ordering::Equal));
-    results.truncate(12);
     results
 }
 
@@ -160,6 +177,7 @@ fn extension_hit_to_result(
         score,
         action: hit.action,
         is_js,
+        ..Default::default()
     }
 }
 

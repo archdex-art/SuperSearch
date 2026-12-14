@@ -6,8 +6,8 @@ export default {
   theme: {
     extend: {
       fontFamily: {
-        sans: ['"Instrument Sans"', ...defaultTheme.fontFamily.sans],
-        mono: ['"Martian Mono"', ...defaultTheme.fontFamily.mono],
+        sans: ['-apple-system', 'BlinkMacSystemFont', ...defaultTheme.fontFamily.sans],
+        mono: defaultTheme.fontFamily.mono,
       },
       colors: {
         // User-customizable accent — see theme.ts. The <alpha-value>

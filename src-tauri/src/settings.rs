@@ -9,11 +9,8 @@ use std::path::PathBuf;
 use parking_lot::RwLock;
 use serde::{Deserialize, Serialize};
 
-/// Built-in default global summon/dismiss hotkey. Exposed so `lib.rs` can
-/// fall back to it — and persist the correction — if the user's configured
-/// shortcut turns out to be one macOS reserves for itself (e.g. Control+Space
-/// for input-source switching), which a third-party registration can only
-/// intermittently win against.
+/// Built-in global summon/dismiss hotkey for new settings.
+/// Registration failures preserve the user's assignment and are shown in Settings.
 pub const DEFAULT_TOGGLE_SHORTCUT: &str = "Alt+Space";
 
 /// User-configurable settings. `#[serde(default)]` keeps old files
@@ -26,11 +23,10 @@ pub struct Settings {
     pub toggle_shortcut: String,
     /// Hide the palette automatically when it loses focus (Spotlight-style).
     pub hide_on_blur: bool,
-    /// Base UI theme identifier (the frontend interprets this — "dark" is
-    /// the only built-in today).
+    /// Base UI theme identifier ("dark" or "light").
     pub theme: String,
-    /// Accent hex color (e.g. "#f5a623") overriding the built-in amber
-    /// identity. `None` = use the default. Validated as `#RRGGBB` client-side
+    /// Accent hex color overriding the built-in focus accent.
+    /// `None` = use the default. Validated as `#RRGGBB` client-side
     /// (the settings UI's color picker); stored as an opaque string here
     /// since the palette only ever consumes it as a CSS value.
     #[serde(default)]
@@ -96,37 +92,24 @@ impl SettingsStore {
         if rev <= state.1 {
             return Ok(false);
         }
+        persist_settings(&self.path, &new)?;
         state.0 = new;
         state.1 = rev;
-        let json = serde_json::to_string_pretty(&state.0).map_err(|e| e.to_string())?;
-        drop(state);
-        if let Some(parent) = self.path.parent() {
-            std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-        }
-        std::fs::write(&self.path, json).map_err(|e| e.to_string())?;
         Ok(true)
     }
 
-    /// Unconditionally replace settings and persist — bypassing the `rev`
-    /// guard entirely, including resetting the applied-rev counter to 0.
-    /// For internal, one-time corrections that happen *before* any frontend
-    /// writes exist yet (currently just the boot-time self-heal that
-    /// overwrites a macOS-reserved shortcut), never for anything racing
-    /// against `update_settings` — using this after the frontend has already
-    /// issued patches would let this call clobber a newer one, and resetting
-    /// the rev counter to 0 would make a *subsequent* stale write look valid
-    /// again.
-    pub fn force_set(&self, new: Settings) -> Result<(), String> {
-        let mut state = self.state.write();
-        state.0 = new;
-        state.1 = 0;
-        let json = serde_json::to_string_pretty(&state.0).map_err(|e| e.to_string())?;
-        drop(state);
-        if let Some(parent) = self.path.parent() {
-            std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-        }
-        std::fs::write(&self.path, json).map_err(|e| e.to_string())
-    }
+}
+
+fn persist_settings(path: &std::path::Path, settings: &Settings) -> Result<(), String> {
+    use std::io::Write;
+    let parent = path.parent().ok_or("Missing settings directory")?;
+    std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    let mut file = tempfile::NamedTempFile::new_in(parent).map_err(|e| e.to_string())?;
+    serde_json::to_writer_pretty(&mut file, settings).map_err(|e| e.to_string())?;
+    file.flush().map_err(|e| e.to_string())?;
+    file.as_file().sync_all().map_err(|e| e.to_string())?;
+    file.persist(path).map_err(|e| e.to_string())?;
+    Ok(())
 }
 
 #[cfg(test)]

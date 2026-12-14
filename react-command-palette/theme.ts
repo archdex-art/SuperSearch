@@ -8,9 +8,9 @@
  * repaint instantly from one variable instead of needing a full reload.
  */
 
-/** The built-in "Instrument" identity color, used when no override is set. */
-export const DEFAULT_ACCENT_HEX = "#f5a623";
-const DEFAULT_ACCENT_RGB = "245 166 35";
+/** Default focus accent; surfaces remain neutral. */
+export const DEFAULT_ACCENT_HEX = "#7ea6ff";
+const DEFAULT_ACCENT_RGB = "126 166 255";
 
 function hexToRgbTriple(hex: string): string {
   const m = /^#?([a-f\d]{2})([a-f\d]{2})([a-f\d]{2})$/i.exec(hex.trim());

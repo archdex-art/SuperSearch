@@ -13,6 +13,8 @@ pub mod system_search;
 pub mod updater;
 pub mod telemetry;
 pub mod window;
+pub mod launcher;
+pub mod calculator;
 
 /// The process-wide OS-automation backend selected for the current platform.
 ///

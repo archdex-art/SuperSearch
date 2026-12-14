@@ -6,6 +6,7 @@
  */
 import { invoke as tauriInvoke } from "@tauri-apps/api/core";
 import { listen as tauriListen, type UnlistenFn } from "@tauri-apps/api/event";
+import type { LauncherDocument, LauncherMutation } from "./launcher";
 
 export const isTauri =
   typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
@@ -25,6 +26,8 @@ export interface BackendResult {
   action?: unknown | null;
   /** True for JS extensions that must be launched via `launch_extension` + Hydrator. */
   is_js?: boolean;
+  home_section?: string | null;
+  icon_path?: string | null;
 }
 
 /** Result of `execute_action` (mirrors src-tauri ExecuteActionResponse). */
@@ -54,7 +57,9 @@ export async function invoke<T>(cmd: string, args?: Record<string, unknown>): Pr
 
 export async function listen<T = unknown>(event: string, cb: (payload: T) => void): Promise<UnlistenFn> {
   if (isTauri) return tauriListen<T>(event, (e) => cb(e.payload));
-  return () => {};
+  const listener = (e: Event) => cb((e as CustomEvent<T>).detail);
+  window.addEventListener(event, listener);
+  return () => window.removeEventListener(event, listener);
 }
 
 // ── Browser-dev mocks ──────────────────────────────────────────────────────
@@ -66,15 +71,74 @@ const MOCK: BackendResult[] = [
   { id: "sys:lock", title: "Lock Screen", subtitle: "Lock the screen immediately", category: "System", icon: "🔒", score: 0.0 },
   { id: "sys:dark_mode", title: "Toggle Dark Mode", subtitle: "Switch appearance", category: "System", icon: "🌗", score: 0.0 },
   { id: "sys:screenshot", title: "Screenshot", subtitle: "Capture the screen", category: "System", icon: "📸", score: 0.0 },
+  { id: "launcher:settings", title: "Open Settings", subtitle: "Customize SuperSearch", category: "Command", icon: "", score: 1 },
 ];
+
+let previewDocument: LauncherDocument = { version: 1, records: {}, favorites: [], recents: [], record_history: true, show_details: false };
+const previewSnapshot = () => ({ document: structuredClone(previewDocument), load_error: null });
+function previewChanged() { window.dispatchEvent(new CustomEvent("supersearch://launcher-changed", { detail: previewSnapshot() })); }
 
 function mock(cmd: string, args?: Record<string, unknown>): unknown {
   const q = String((args?.query as string) ?? "").toLowerCase();
   switch (cmd) {
     case "search_query": {
-      if (!q) return [];
-      return MOCK.filter((r) => `${r.title} ${r.subtitle}`.toLowerCase().includes(q));
+      if (!q) {
+        const seen = new Set<string>();
+        return [
+          ...previewDocument.favorites.map(id => ({ id, section: "favorites" })),
+          ...previewDocument.recents.map(id => ({ id, section: "recent" })),
+          ...MOCK.filter(r => r.id.startsWith("app:") || r.id === "launcher:settings").sort((a, b) => a.title.localeCompare(b.title)).map(r => ({ id: r.id, section: "suggestions" })),
+        ].flatMap(({ id, section }) => {
+          const row = MOCK.find(r => r.id === id);
+          if (!row || seen.has(id)) return [];
+          seen.add(id);
+          return [{ ...row, home_section: section }];
+        });
+      }
+      return MOCK.filter(r => `${r.title} ${r.subtitle}`.toLowerCase().includes(q) || previewDocument.records[r.id]?.alias === q)
+        .sort((a, b) => Number(previewDocument.records[b.id]?.alias === q) - Number(previewDocument.records[a.id]?.alias === q) || b.score - a.score);
     }
+    case "get_launcher_state": return previewSnapshot();
+    case "get_launcher_notice": return null;
+    case "get_shortcut_status": return [];
+    case "get_application_icon": return null;
+    case "begin_shortcut_capture": return "preview-capture";
+    case "end_shortcut_capture": return [];
+    case "open_settings_window": window.open("/settings.html", "supersearch-settings"); return null;
+    case "reset_launcher":
+      previewDocument = { version: 1, records: {}, favorites: [], recents: [], record_history: true, show_details: false }; previewChanged(); return previewSnapshot();
+    case "list_launcher_commands":
+      return MOCK.filter(r => r.title.toLowerCase().includes(q)).map(result => ({ result, available: true, alias: previewDocument.records[result.id]?.alias ?? null, shortcut: previewDocument.records[result.id]?.shortcut ?? null, favorite: previewDocument.favorites.includes(result.id), binding_error: null }));
+    case "set_command_shortcut": {
+      const id = String(args?.id);
+      const row = MOCK.find(r => r.id === id);
+      if (!row) throw new Error("Unknown preview command");
+      const record = previewDocument.records[id] ??= { id, title: row.title, category: row.category, alias: null, shortcut: null, last_used_ms: null };
+      record.shortcut = args?.shortcut as string | null;
+      previewChanged(); return [];
+    }
+    case "update_launcher": {
+      const mutation = args?.mutation as LauncherMutation;
+      if ("id" in mutation) {
+        const row = MOCK.find(r => r.id === mutation.id);
+        if (!row) throw new Error("Unknown preview command");
+        const record = previewDocument.records[row.id] ??= { id: row.id, title: row.title, category: row.category, alias: null, shortcut: null, last_used_ms: null };
+        if (mutation.kind === "favorite") { previewDocument.favorites = previewDocument.favorites.filter(id => id !== row.id); if (mutation.enabled) previewDocument.favorites.push(row.id); }
+        if (mutation.kind === "alias") {
+          const alias = mutation.alias?.trim().toLowerCase() || null;
+          if (alias && (alias.length > 32 || /\s/.test(alias) || /^[/$]/.test(alias))) throw new Error("Use 1–32 characters without spaces or a leading / or $.");
+          if (alias && Object.values(previewDocument.records).some(r => r.id !== row.id && r.alias === alias)) throw new Error("Alias already assigned");
+          record.alias = alias;
+        }
+        if (mutation.kind === "remove_command") { delete previewDocument.records[row.id]; previewDocument.favorites = previewDocument.favorites.filter(id => id !== row.id); previewDocument.recents = previewDocument.recents.filter(id => id !== row.id); }
+      } else if (mutation.kind === "show_details") previewDocument.show_details = mutation.enabled;
+      else if (mutation.kind === "history_enabled") previewDocument.record_history = mutation.enabled;
+      else if (mutation.kind === "clear_history") previewDocument.recents = [];
+      previewChanged(); return previewSnapshot();
+    }
+    case "execute_launcher_action":
+    case "open_calculator":
+      return { success: false, detail: "Native actions require the desktop app. This is a browser preview.", dismiss: false, warning: null };
     case "query_extensions":
       return [];
     case "agent_query":

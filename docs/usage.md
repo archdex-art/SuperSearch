@@ -25,6 +25,63 @@ Just start typing. A single fuzzy-ranked list merges:
 - Results from any enabled extensions (see [extensions.md](extensions.md)) —
   merged into the same ranked list, not a separate panel
 
+The selected search result supplies a muted inline suggestion. Press **Tab**
+with the caret at the end to fill in its full name without launching it;
+**Enter** runs the selected result. **↑ / ↓** changes the suggested result.
+Substring/fuzzy matches show the proposed full name after an arrow.
+Tab retains normal focus navigation when no completion is available;
+**Shift+Tab** always moves focus backward. Suggestions stay hidden during
+composition, arithmetic, loading, and edits in the middle of the query.
+
+### Inline arithmetic
+
+Type an expression such as `1+1` to see `= 2` beside it in the search bar.
+Arithmetic uses a compact bar without file results or command actions.
+On macOS, **Open in Calculator** sends the current valid expression to Apple's
+Calculator in Scientific mode and evaluates it, replacing its current calculation.
+Parentheses, percentages, and scientific notation are translated to preserve
+the inline arithmetic semantics. The clipboard is untouched.
+Allow SuperSearch under **System Settings → Privacy & Security → Accessibility**
+and approve Automation access to System Events when prompted. Permission or
+activation failures are reported in the launcher. The button is disabled for
+incomplete or invalid expressions.
+Supported syntax: `+`, `-`, `*`/`×`, `/`/`÷`, powers (`^`), parentheses,
+decimals, scientific notation, and postfix percentages (`20% * 150 = 30`).
+A trailing `=` is optional. Results use up to 12 significant digits.
+Incomplete expressions clear the previous answer; invalid or undefined
+calculations show an inline message. This is arithmetic, not an equation
+solver or a unit/currency converter. Ordinary text restores normal search;
+**Esc** clears the expression.
+
+
+### Home and customization
+
+An empty query shows Favorites, Recently Used, and Suggestions. Entries are
+deduplicated; unavailable saved targets remain manageable in Settings but are
+not executable. Successful primary actions update history unless recording is
+disabled. Reveal and Copy Path do not update recency.
+
+- **↑ / ↓**, **Home / End** select results; **Return** runs the selected command.
+- **⌘ K** opens searchable actions; **Esc** closes the menu before clearing the
+  query or dismissing the palette. **⌘ ,** opens Settings.
+- **Settings → Commands** manages favorites, aliases, and global shortcuts.
+  Aliases are unique, case-insensitive, single tokens of up to 32 characters;
+  `/` and `$` prefixes are reserved.
+- **Show Details** toggles the optional inspector. Narrow windows show a
+  back-to-results control rather than compressing the result list.
+- **Settings → General** can disable recording or clear history. Disabling
+  recording retains existing history until explicitly cleared.
+
+Launcher preferences are stored separately in `launcher.json` under the app
+data directory. Writes replace the file atomically before updating memory.
+Unreadable/unsupported data is retained for recovery; the explicit reset flow
+backs it up. Shortcut registration failures are displayed rather than silently
+replacing the assigned shortcut. Capture suspends launcher bindings and restores
+them when recording ends, loses focus, or its window closes.
+
+The browser preview uses sample search/customization data and cannot launch
+native applications. Use the Tauri app to exercise OS actions and global keys.
+
 ## 2. Natural-language agent
 
 Full conversational commands route through the intent classifier
