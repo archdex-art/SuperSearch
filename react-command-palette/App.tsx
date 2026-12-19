@@ -8,11 +8,14 @@ import { CommandIcon } from "./CommandIcon";
 import { customizable, executeLauncher, getLauncher, isMac, modifierLabel, updateLauncher, type LauncherAction, type LauncherSnapshot } from "./launcher";
 import { calculate } from "./calculator";
 import type { ActionResponse } from "./launcher";
+import { ExtensionManager } from "./ExtensionManager";
+import { Settings } from "./Settings";
 
 export default function App() {
   const reduced = useReducedMotion();
   const [query, setQuery] = useState("");
   const queryRef = useRef("");
+  const [view, setView] = useState<"palette" | "extensions" | "settings">("palette");
   const [inputFocused, setInputFocused] = useState(false);
   const [caretAtEnd, setCaretAtEnd] = useState(true);
   const [composing, setComposing] = useState(false);
@@ -66,8 +69,30 @@ export default function App() {
       try {
         const results = await invoke<BackendResult[]>("search_query", { query: q });
         if (cancelled) return;
-        setRows(results ?? []); setResultQuery(q); setStatus("ready");
-        setSelected(id => results?.some(r => r.id === id) ? id : results?.[0]?.id ?? null);
+        const commands: BackendResult[] = [];
+        if (q && (/^(ext|manage|plugin)/i.test(q) || "manage extensions".includes(q.toLowerCase()))) {
+          commands.push({
+            id: "view:extensions",
+            title: "Manage Extensions",
+            subtitle: "Install, enable, and trust extensions",
+            icon: "🧩",
+            category: "Command",
+            score: 1,
+          });
+        }
+        if (q && (/^(set|pref|config)/i.test(q) || "settings preferences".includes(q.toLowerCase()))) {
+          commands.push({
+            id: "view:settings",
+            title: "Settings",
+            subtitle: "Shortcut, theme, and behavior",
+            icon: "⚙️",
+            category: "Command",
+            score: 1,
+          });
+        }
+        const nextRows = [...commands, ...(results ?? [])];
+        setRows(nextRows); setResultQuery(q); setStatus("ready");
+        setSelected(id => nextRows.some(r => r.id === id) ? id : nextRows[0]?.id ?? null);
       } catch (e) {
         if (!cancelled) { setRows([]); setStatus("error"); setError(String(e)); }
       }
@@ -120,7 +145,11 @@ export default function App() {
     if (executing.current || closingRef.current || !ready || queryRef.current.trim() !== resultQuery) return;
     executing.current = true; setBusy(true); setError(null);
     try {
-      if (customizable(row.id)) {
+      if (row.id === "view:extensions") {
+        setView("extensions");
+      } else if (row.id === "view:settings") {
+        setView("settings");
+      } else if (customizable(row.id)) {
         const response = await executeLauncher(row.id, action);
         if (!response.success) throw new Error(response.detail);
         if (response.warning) setError(`Action completed, but preferences could not be saved: ${response.warning}`);
@@ -190,6 +219,7 @@ export default function App() {
     <motion.main className={`launcher-shell${calculation ? " calculator-mode" : ""}`} role="dialog" aria-label="SuperSearch" initial={false} variants={{ exit: { opacity: 0, scale: reduced ? 1 : 0.98 }, visible: { opacity: 1, scale: 1 } }} animate={closing ? "exit" : "visible"} transition={{ duration: reduced ? 0 : 0.12 }} onAnimationComplete={definition => {
       if (definition === "exit" && closingRef.current) { void invoke("hide_window").catch(e => { setClosingBoth(false); setError(String(e)); }); }
     }}>
+      {view === "extensions" ? <ExtensionManager onClose={() => setView("palette")} /> : view === "settings" ? <Settings onClose={() => setView("palette")} /> : <>
       <header className="launcher-search">
         <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.7" aria-hidden><circle cx="10.5" cy="10.5" r="6.5"/><path d="m16 16 5 5"/></svg>
         <div className="launcher-query">
@@ -233,6 +263,7 @@ export default function App() {
       {error && <div role="alert" className="launcher-notice"><span>{error}</span><button aria-label="Dismiss error" onClick={() => setError(null)}>Dismiss</button></div>}
       {!calculation && <footer className="launcher-footer"><button aria-label="Open Settings" title={`${modifierLabel}, · Settings`} onClick={() => void invoke("open_settings_window").catch(e => setError(String(e)))}>SuperSearch</button><span className="footer-status">{busy ? "Running…" : status === "loading" ? "Searching…" : active ? `${filtered.length} results` : ""}</span><div className="footer-actions"><button onClick={choose} disabled={!active || !ready || busy || !!extension}>Open <kbd>↵</kbd></button><span className="footer-divider"/><button aria-expanded={actions} onClick={() => setActions(a => !a)} disabled={!active || !ready || !!extension}>Actions <kbd>{modifierLabel} K</kbd></button></div></footer>}
       {actions && active && <ActionMenu key={active.id} result={active} snapshot={snapshot} onClose={closeActions} onExecute={action => execute(active, action)} onChanged={refresh}/ >}
+      </>}
     </motion.main>
   </div>;
 }
