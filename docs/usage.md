@@ -97,15 +97,29 @@ each step is authorized and journaled independently.
 
 ## 3. Direct app injection (`/appname`)
 
-Prefix with `/` and an app name to inject keystrokes directly into that app,
-waking it if it's closed:
+Prefix with `/` and an app name to send text to that app's focused editable
+input, waking it if it's closed:
 
-- `/chatgpt draft an email to my boss`
-- `/brave open github.com`
-- `/notes …`
+Typing `/` lists installed applications; continue with `/bra` to narrow the list.
+Use **↑ / ↓** to choose an app and **Tab** to fill its name plus a trailing space.
+Clicking a suggestion or pressing **Enter** while choosing an app also only
+fills the target—it does not launch or execute anything.
+Multi-word names are quoted automatically: `/"Brave Browser" `.
+Then type the task, for example `/"Brave Browser" open github.com`, and press
+**Enter** to execute. Existing aliases such as `/brave` and `/chrome` still work.
 
-This requires **Accessibility** permission (macOS) — SuperSearch prompts on
-first use of an app command. Without it, the app opens but nothing types.
+- `/chatgpt what is regression` opens a new chat, fills the composer, and
+  submits the prompt. SuperSearch verifies that the composer accepted the text
+  and cleared after submission.
+- Other apps receive the literal task text followed by **Return** in their
+  focused message/search field. Slash commands do not interpret arbitrary
+  natural-language instructions or navigate an app's UI.
+
+This requires **Accessibility** and **Automation** permission on macOS.
+Enable SuperSearch in **System Settings → Privacy & Security**. If permission
+is missing, no editable input is ready, focus changes, or text delivery fails,
+SuperSearch returns to the foreground with an error rather than silently
+reporting success. The clipboard is not changed.
 
 ## 4. Terminal execution (`$` / `/terminal`)
 

@@ -7,6 +7,7 @@ and their published installers.
 ## [Unreleased]
 
 ### Added
+- Installed-application suggestions for `/` commands, with Tab completion, quoted multi-word targets, and selection separated from execution.
 - Inline selected-result suggestions with Tab autofill, arrow-key selection, and preserved focus navigation when no completion is available.
 - Inline arithmetic answers in a compact search bar, with precedence, powers, parentheses, percentages, and safe non-executable parsing.
 - Right-aligned **Open in Calculator** action transfers and evaluates the current expression in macOS Calculator, preserving arithmetic precedence without changing the clipboard; permission failures are reported.
@@ -22,6 +23,10 @@ and their published installers.
 - **AI Integration (MCP):** Extensions automatically compile to Model Context Protocol (MCP) schemas, dynamically extending the `AgentController`'s capabilities without hardcoding.
 - **Ed25519 Extension Security:** Added strict cryptographic bundle verification ensuring tampered or unsigned scripts cannot execute.
 - **Developer CLI:** Built `@supersearch/cli` delivering React Fast Refresh (HMR) during local development over a dedicated WebSocket.
+
+### Fixed
+- Slash app commands now wait for a focused editable input and verify text delivery instead of blindly typing after a fixed delay. ChatGPT opens a new chat and confirms prompt submission using direct macOS Accessibility references.
+- Failed native actions return SuperSearch to the foreground so permission and delivery errors remain visible.
 
 ## [0.1.20] — 2026-07-22
 
