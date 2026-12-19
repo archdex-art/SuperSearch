@@ -55,14 +55,23 @@ pub struct ExecuteActionResponse {
 #[command]
 pub async fn execute_action(
     request: ExecuteActionRequest,
+    app: tauri::AppHandle,
     state: tauri::State<'_, AppState>,
 ) -> Result<ExecuteActionResponse, String> {
     let agent = state.agent.clone();
     let boot_instant = state.boot_instant;
     let journal = state.journal_sender.clone();
-    tokio::task::spawn_blocking(move || run_action(request, &agent, boot_instant, &journal))
+    let result = tokio::task::spawn_blocking(move || run_action(request, &agent, boot_instant, &journal))
         .await
-        .map_err(|e| format!("action task panicked: {e}"))?
+        .map_err(|e| format!("action task panicked: {e}"))
+        .and_then(|result| result);
+    if !matches!(&result, Ok(response) if response.success) {
+        use tauri::Manager;
+        if let Some(window) = app.get_webview_window("main") {
+            crate::show_palette(&window);
+        }
+    }
+    result
 }
 
 /// The actual (blocking, OS-touching) action pipeline. See `execute_action`'s
@@ -561,28 +570,21 @@ fn open_terminal(cmd: &str, action_id: &str) -> Result<ExecuteActionResponse, St
 /// Send a typed command to a running application.
 fn send_app_command(app_name: &str, task: &str, action_id: &str) -> Result<ExecuteActionResponse, String> {
     #[cfg(target_os = "macos")]
-    return execute_argv(
-        "osascript",
-        &[
-            "-e", "on run argv",
-            "-e", "set appName to item 1 of argv",
-            "-e", "set taskText to item 2 of argv",
-            "-e", "set wasRunning to application appName is running",
-            "-e", "tell application appName to activate",
-            "-e", "if not wasRunning then",
-            "-e", "delay 2.5",
-            "-e", "else",
-            "-e", "delay 1.0",
-            "-e", "end if",
-            "-e", "tell application \"System Events\" to keystroke taskText",
-            "-e", "tell application \"System Events\" to key code 36",
-            "-e", "end run",
-            "--", app_name, task,
-        ],
-        action_id,
-        &format!("Command in {}", app_name),
-        "System",
-    );
+    {
+        static TRANSFER: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
+        let _guard = TRANSFER.try_lock().ok_or("An app is already receiving a task")?;
+        let mut response = execute_argv(
+            "osascript",
+            &["-l", "JavaScript", "-e", include_str!("app_command.js"), "--", app_name, task],
+            action_id,
+            &format!("Command in {}", app_name),
+            "System",
+        )?;
+        if response.success {
+            response.detail = format!("Task entered in {} and Return sent", app_name);
+        }
+        return Ok(response);
+    }
     #[cfg(not(target_os = "macos"))]
     {
         // Keystroke injection into arbitrary apps requires platform-specific

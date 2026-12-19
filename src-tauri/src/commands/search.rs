@@ -37,6 +37,9 @@ pub struct SearchResult {
     pub is_js: bool,
     pub home_section: Option<String>,
     pub icon_path: Option<String>,
+    /// Selecting this row fills the query instead of executing an action.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub completion: Option<String>,
 }
 
 /// Execute a unified search query across all indexes.
@@ -69,6 +72,19 @@ pub async fn search_query(
         if q.is_empty() {
             system_search::refresh_applications();
             return super::launcher::home_results(&snapshot);
+        }
+        if let Some((name, task)) = slash_target(query.trim()) {
+            if task.is_empty() {
+                let apps = if name.is_empty() {
+                    system_search::installed_applications()
+                } else {
+                    system_search::search_applications(name)
+                };
+                let mut suggestions: Vec<_> = apps.into_iter().filter_map(slash_suggestion).collect();
+                suggestions.sort_by(|a, b| b.score.total_cmp(&a.score).then_with(|| a.title.cmp(&b.title)));
+                suggestions.truncate(12);
+                return suggestions;
+            }
         }
         let alias_id = snapshot.document.records.values().find(|r| r.alias.as_deref() == Some(q.as_str())).map(|r| r.id.clone());
         let mut results = run_search(query, &agent, &registry);
@@ -181,6 +197,32 @@ fn extension_hit_to_result(
     }
 }
 
+/// Quoted app names let a completed multi-word target remain distinct from its task.
+fn slash_target(query: &str) -> Option<(&str, &str)> {
+    let rest = query.strip_prefix('/')?;
+    if let Some(quoted) = rest.strip_prefix('"') {
+        return Some(match quoted.find('"') {
+            Some(end) => (&quoted[..end], quoted[end + 1..].trim()),
+            None => (quoted, ""),
+        });
+    }
+    Some(match rest.find(char::is_whitespace) {
+        Some(end) => (&rest[..end], rest[end..].trim()),
+        None => (rest, ""),
+    })
+}
+
+fn slash_suggestion(mut row: SearchResult) -> Option<SearchResult> {
+    // These delimiters cannot be represented by the app-command wire format.
+    if row.title.contains(['"', '|', '\n', '\r']) { return None; }
+    let target = if row.title.chars().any(char::is_whitespace) {
+        format!("\"{}\"", row.title)
+    } else { row.title.clone() };
+    row.completion = Some(format!("/{target} "));
+    row.subtitle = "Tab to select this app, then type what to do".into();
+    Some(row)
+}
+
 /// Map a `$`/`/terminal`/`/app` prefixed query to its synthetic command result.
 /// Pure (no IPC/OS), so it is unit-testable. Returns `None` if not a command.
 fn command_prefix_result(q: &str) -> Option<SearchResult> {
@@ -207,11 +249,8 @@ fn command_prefix_result(q: &str) -> Option<SearchResult> {
     }
 
     // App command: "/app some task".
-    if q.starts_with('/') {
-        if let Some(space_idx) = q.find(' ') {
-            let raw = &q[1..space_idx];
-            let task = q[space_idx + 1..].trim();
-            if !raw.is_empty() && !task.is_empty() {
+    if let Some((raw, task)) = slash_target(q) {
+            if !raw.is_empty() && !task.is_empty() && !raw.contains('|') {
                 let app_name = match raw.to_lowercase().as_str() {
                     "chrome" => "Google Chrome",
                     "brave" => "Brave Browser",
@@ -230,7 +269,6 @@ fn command_prefix_result(q: &str) -> Option<SearchResult> {
                     ..Default::default()
                 });
             }
-        }
     }
     None
 }
@@ -287,5 +325,22 @@ mod tests {
         assert!(command_prefix_result("$").is_none());
         assert!(command_prefix_result("$   ").is_none());
         assert!(command_prefix_result("/app").is_none());
+    }
+
+    #[test]
+    fn slash_completion_preserves_multiword_target_and_task() {
+        let row = slash_suggestion(SearchResult {
+            title: "Brave Browser".into(), id: "app:/Applications/Brave Browser.app".into(),
+            ..Default::default()
+        }).unwrap();
+        assert_eq!(row.completion.as_deref(), Some("/\"Brave Browser\" "));
+        assert!(command_prefix_result(row.completion.as_deref().unwrap()).is_none());
+        let query = format!("{}search for rust", row.completion.unwrap());
+        assert_eq!(command_prefix_result(&query).unwrap().id, "appcmd:Brave Browser|search for rust");
+        assert_eq!(slash_target("/bra"), Some(("bra", "")));
+        assert_eq!(slash_target("/"), Some(("", "")));
+        assert_eq!(slash_target("/\"Visual Studio"), Some(("Visual Studio", "")));
+        assert_eq!(slash_target("/brave search web"), Some(("brave", "search web")));
+        assert!(slash_suggestion(SearchResult { title: "bad|name".into(), ..Default::default() }).is_none());
     }
 }

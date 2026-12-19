@@ -28,6 +28,7 @@ export interface BackendResult {
   is_js?: boolean;
   home_section?: string | null;
   icon_path?: string | null;
+  completion?: string | null;
 }
 
 /** Result of `execute_action` (mirrors src-tauri ExecuteActionResponse). */
@@ -82,6 +83,16 @@ function mock(cmd: string, args?: Record<string, unknown>): unknown {
   const q = String((args?.query as string) ?? "").toLowerCase();
   switch (cmd) {
     case "search_query": {
+      if (q.startsWith("/")) {
+        const raw = String(args?.query ?? "").trim().slice(1);
+        const target = raw.startsWith('"') ? raw.slice(1).split('"')[0] : raw.split(/\s/, 1)[0];
+        const task = raw.startsWith('"')
+          ? (raw.includes('"', 1) ? raw.slice(raw.indexOf('"', 1) + 1).trim() : "")
+          : raw.slice(target.length).trim();
+        if (task) return [{ id: `appcmd:${target}|${task}`, title: `Execute in ${target}`, subtitle: task, category: "Command", icon: "", score: 2 }];
+        return MOCK.filter(r => r.id.startsWith("app:") && r.title.toLowerCase().includes(target.toLowerCase()))
+          .map(r => ({ ...r, completion: `/${/\s/.test(r.title) ? `"${r.title}"` : r.title} `, subtitle: "Tab to select this app, then type what to do" }));
+      }
       if (!q) {
         const seen = new Set<string>();
         return [

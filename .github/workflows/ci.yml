@@ -32,6 +32,9 @@ jobs:
       - name: Typecheck + build (tsc --noEmit && vite build)
         run: npm --prefix react-command-palette run build
 
+      - name: App command delivery regression tests
+        run: node --test src-tauri/src/commands/app_command.test.cjs
+
   # ── macOS — full Tauri build + tests ───────────────────────────────────────
   build-macos:
     name: Build & test (macOS)

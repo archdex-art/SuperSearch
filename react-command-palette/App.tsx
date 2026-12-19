@@ -45,14 +45,17 @@ export default function App() {
   const details = snapshot?.document.show_details ?? false;
   const categories = [...new Set(rows.map(r => r.category))];
   const completion = ready && inputFocused && caretAtEnd && !inputScrolled && !composing
-    && !actions && !extension && query.trim() && !/^[/$]/.test(query.trim())
-    && active && customizable(active.id) && active.title.toLowerCase() !== query.trim().toLowerCase()
+    && !actions && !extension && query.trim()
+    && active && (active.completion
+      ? active.completion !== query
+      : !/^[/$]/.test(query.trim()) && customizable(active.id) && active.title.toLowerCase() !== query.trim().toLowerCase())
     ? active : null;
+  const completionText = completion?.completion ?? completion?.title ?? "";
   const completionSuffix = completion
-    ? completion.title.toLowerCase().startsWith(query.toLowerCase())
-      ? completion.title.slice(query.length) : ` → ${completion.title}`
+    ? completionText.toLowerCase().startsWith(query.toLowerCase())
+      ? completionText.slice(query.length) : ` → ${completionText}`
     : "";
-  const completionAction = completion?.category === "System" ? "Run" : "Open";
+  const completionAction = completion?.completion ? "Tab to select app" : completion?.category === "System" ? "Run" : "Open";
 
   useEffect(() => {
     let cancelled = false;
@@ -118,6 +121,12 @@ export default function App() {
   const closeActions = () => { setActions(false); requestAnimationFrame(() => input.current?.focus()); };
   const execute = async (row: BackendResult, action: LauncherAction = "primary") => {
     if (executing.current || closingRef.current || !ready || queryRef.current.trim() !== resultQuery) return;
+    if (row.completion) {
+      queryRef.current = row.completion;
+      setQuery(row.completion); setSelected(row.id); setError(null);
+      requestAnimationFrame(() => input.current?.focus());
+      return;
+    }
     executing.current = true; setBusy(true); setError(null);
     try {
       if (customizable(row.id)) {
@@ -155,7 +164,7 @@ export default function App() {
   const choose = () => { if (active) void execute(active).catch(() => {}); };
   const keyboard = (e: React.KeyboardEvent) => {
     if (e.nativeEvent.isComposing || (e.repeat && e.key === "Enter")) return;
-    if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "k") { e.preventDefault(); if (active && ready && !extension) setActions(a => !a); return; }
+    if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "k") { e.preventDefault(); if (active && !active.completion && ready && !extension) setActions(a => !a); return; }
     if ((e.metaKey || e.ctrlKey) && e.key === ",") { e.preventDefault(); void invoke("open_settings_window").catch(e => setError(String(e))); return; }
     if (actions) return;
     if (e.key === "Escape") {
@@ -171,8 +180,8 @@ export default function App() {
       && completion && queryRef.current.trim() === resultQuery
       && input.current?.selectionStart === query.length && input.current.selectionEnd === query.length) {
       e.preventDefault();
-      queryRef.current = completion.title;
-      setQuery(completion.title);
+      queryRef.current = completionText;
+      setQuery(completionText);
       setSelected(completion.id);
       setError(null);
       return;
@@ -231,8 +240,8 @@ export default function App() {
         {details && active && <aside className="launcher-details" aria-label="Command details"><button className="details-back launcher-button" onClick={() => void updateLauncher({ kind: "show_details", enabled: false }).then(refresh).catch(e => setError(String(e)))}>Back to results</button><CommandIcon id={active.id} iconPath={active.icon_path} fallback={active.icon} category={active.category}/><h2>{active.title}</h2><p>{active.subtitle}</p><dl><dt>Type</dt><dd>{active.category}</dd><dt>Alias</dt><dd>{snapshot?.document.records[active.id]?.alias || "Not assigned"}</dd><dt>Shortcut</dt><dd>{snapshot?.document.records[active.id]?.shortcut || "Not assigned"}</dd></dl></aside>}
       </div>}
       {error && <div role="alert" className="launcher-notice"><span>{error}</span><button aria-label="Dismiss error" onClick={() => setError(null)}>Dismiss</button></div>}
-      {!calculation && <footer className="launcher-footer"><button aria-label="Open Settings" title={`${modifierLabel}, · Settings`} onClick={() => void invoke("open_settings_window").catch(e => setError(String(e)))}>SuperSearch</button><span className="footer-status">{busy ? "Running…" : status === "loading" ? "Searching…" : active ? `${filtered.length} results` : ""}</span><div className="footer-actions"><button onClick={choose} disabled={!active || !ready || busy || !!extension}>Open <kbd>↵</kbd></button><span className="footer-divider"/><button aria-expanded={actions} onClick={() => setActions(a => !a)} disabled={!active || !ready || !!extension}>Actions <kbd>{modifierLabel} K</kbd></button></div></footer>}
-      {actions && active && <ActionMenu key={active.id} result={active} snapshot={snapshot} onClose={closeActions} onExecute={action => execute(active, action)} onChanged={refresh}/ >}
+      {!calculation && <footer className="launcher-footer"><button aria-label="Open Settings" title={`${modifierLabel}, · Settings`} onClick={() => void invoke("open_settings_window").catch(e => setError(String(e)))}>SuperSearch</button><span className="footer-status">{busy ? "Running…" : status === "loading" ? "Searching…" : active ? `${filtered.length} results` : ""}</span><div className="footer-actions"><button onClick={choose} disabled={!active || !ready || busy || !!extension}>{active?.completion ? "Select App" : active?.id.startsWith("appcmd:") ? "Run" : "Open"} <kbd>↵</kbd></button><span className="footer-divider"/><button aria-expanded={actions} onClick={() => setActions(a => !a)} disabled={!active || !!active.completion || !ready || !!extension}>Actions <kbd>{modifierLabel} K</kbd></button></div></footer>}
+      {actions && active && !active.completion && <ActionMenu key={active.id} result={active} snapshot={snapshot} onClose={closeActions} onExecute={action => execute(active, action)} onChanged={refresh}/ >}
     </motion.main>
   </div>;
 }
