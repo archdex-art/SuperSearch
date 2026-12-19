@@ -1,7 +1,7 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { invoke, type AppSettings } from "./bridge";
 
-const DEFAULTS: AppSettings = { toggle_shortcut: "Alt+Space", hide_on_blur: true, theme: "dark" };
+const DEFAULTS: AppSettings = { toggle_shortcut: "Alt+Space", hide_on_blur: true, theme: "dark", accent_color: null };
 
 /**
  * Settings view — the global summon hotkey, hide-on-blur, and theme. Persisted
@@ -10,6 +10,7 @@ const DEFAULTS: AppSettings = { toggle_shortcut: "Alt+Space", hide_on_blur: true
 export function Settings({ onClose }: { onClose: () => void }) {
   const [s, setS] = useState<AppSettings>(DEFAULTS);
   const [status, setStatus] = useState<string | null>(null);
+  const revision = useRef(0);
 
   useEffect(() => {
     void (async () => {
@@ -36,12 +37,11 @@ export function Settings({ onClose }: { onClose: () => void }) {
 
   const save = useCallback(async () => {
     const next: AppSettings = {
+      ...s,
       toggle_shortcut: s.toggle_shortcut.trim() || DEFAULTS.toggle_shortcut,
-      hide_on_blur: s.hide_on_blur,
-      theme: s.theme,
     };
     try {
-      await invoke("update_settings", { settings: next });
+      await invoke("update_settings", { settings: next, rev: ++revision.current });
       setStatus("Saved");
     } catch (e) {
       setStatus(`Failed: ${e}`);

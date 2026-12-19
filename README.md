@@ -4,6 +4,8 @@
 
 SuperSearch is not just another launcher or command palette. It is a fundamental evolution of how you interact with your operating system. Traditional launchers (like Raycast or Alfred) act as search bars with extensions. SuperSearch acts as an **Intent-Driven Runtime Kernel** that understands natural language, synthesizes multi-step execution graphs, and orchestrates actions autonomously across your local system environment.
 
+[Documentation](docs/README.md) · [Roadmap](ROADMAP.md) · [Contributing](CONTRIBUTING.md) · [Changelog](CHANGELOG.md) · [Releases](https://github.com/archdex-art/SuperSearch/releases)
+
 ---
 
 ## 🌟 Core Philosophy & Features
@@ -21,7 +23,7 @@ SuperSearch is not just another launcher or command palette. It is a fundamental
 
 SuperSearch follows a modular architecture built for performance, security, and native integrations:
 
-* **`ui/` (Frontend):** A blazingly fast vanilla HTML/CSS/JS interface designed with rich, glassmorphic aesthetics. It communicates with the Rust backend entirely via Tauri IPC channels.
+* **`react-command-palette/` (Frontend):** A React + TypeScript + Tailwind + Framer Motion command palette (Spotlight/Raycast-grade motion). Built with Vite; the bundled `dist/` is what Tauri loads as `frontendDist`. It communicates with the Rust backend entirely via Tauri IPC channels. See [`react-command-palette/README.md`](react-command-palette/README.md) for the motion architecture.
 * **`src-tauri/` (App Host):** The Tauri daemon. Handles global hotkeys, window management, fuzzy searching (`commands/search.rs`), and dispatches OS-level AppleScript executions (`commands/actions.rs`).
 * **`crates/supersearch-runtime/` (AI Kernel):** The autonomous brain of SuperSearch.
   * `patterns.rs` — Natural Language Classifier mapped to deterministic Intents.
@@ -85,6 +87,19 @@ prompt you for Accessibility access.
 ---
 
 ## ⌨️ Usage Guide
+
+### Launcher customization (unreleased)
+
+The launcher opens to Favorites, Recently Used, and Suggestions. Press **⌘ K**
+on a result for actions; **⌘ ,** opens Settings. Pin commands, assign exact-match
+aliases, and record per-command global shortcuts in **Settings → Commands**.
+Details are optional; **Settings → General** controls history recording and
+clearing. App/file results offer **Reveal in Finder** and **Copy Path**.
+Arithmetic expressions such as `1+1` show their answer inline in a compact bar.
+
+This implements the daily launcher workflow, not full Raycast feature parity.
+Clipboard history, snippets, quicklinks, and window-management
+workflows remain separate work. See [usage](docs/usage.md).
 
 ### 1. Unified Search
 Press **⌥ Space (Option+Space)** anywhere to summon the palette, then just start typing — it fuzzy-matches system settings (`Sleep`, `Empty Trash`), Applications (`Spotify`, `Xcode`), and local files. Press the hotkey again, hit **Esc**, or click away to dismiss it (Spotlight-style). SuperSearch runs as a menu-bar/accessory app with no Dock icon and floats over full-screen apps.
@@ -170,3 +185,8 @@ The capability system (`capability/`) and the append-only journal (`journal/`) a
 ## 🛠️ Contributing
 
 When contributing to the runtime kernel, ensure that new `AgentIntent` additions are mapped properly through `TaskPlanner` to guarantee safe execution limits. Run `cargo build --workspace` to ensure both the Tauri app and the Runtime compile cleanly.
+
+See [CONTRIBUTING.md](CONTRIBUTING.md) for dev setup, PR expectations, and
+code conventions, and [docs/](docs/README.md) for the detailed architecture,
+usage, extension, and security reference. Planned work lives in
+[ROADMAP.md](ROADMAP.md); released versions in [CHANGELOG.md](CHANGELOG.md).

@@ -8,6 +8,7 @@
 use std::io::Read;
 use std::path::Path;
 use std::process::{Command, Stdio};
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
@@ -51,6 +52,35 @@ pub enum HostError {
     BadOutput(String),
 }
 
+/// Spawn `cmd`, retrying briefly on `ETXTBSY` ("Text file busy").
+///
+/// A script extension's entrypoint can be spawned immediately after being
+/// written to disk — right after install/update in production, or by
+/// `write_script` in the tests below. On Linux and macOS, `execve` can
+/// transiently refuse with ETXTBSY (errno 26) if the kernel hasn't yet
+/// released the inode's write-busy bookkeeping, even though the writer
+/// already closed its file handle — a narrow, well-documented race, not
+/// real contention. Confirmed non-deterministic in CI: the exact same
+/// commit's test suite passed on one run and hit this on another. A few
+/// retries with a short backoff reliably clears it; any other spawn error
+/// is returned immediately.
+fn spawn_retrying_on_text_busy(cmd: &mut Command) -> std::io::Result<std::process::Child> {
+    const MAX_ATTEMPTS: u32 = 5;
+    const RETRY_DELAY: Duration = Duration::from_millis(20);
+    let mut last_err = None;
+    for _ in 0..MAX_ATTEMPTS {
+        match cmd.spawn() {
+            Ok(child) => return Ok(child),
+            Err(e) if e.raw_os_error() == Some(26) => {
+                last_err = Some(e);
+                std::thread::sleep(RETRY_DELAY);
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    Err(last_err.expect("loop runs MAX_ATTEMPTS >= 1 times"))
+}
+
 /// Run a script extension's entrypoint for `query`, returning parsed results.
 ///
 /// `dir` is the extension directory; `entrypoint` is the manifest's relative
@@ -71,9 +101,20 @@ pub fn run_query(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
 
-    let mut child = cmd.spawn().map_err(|e| HostError::Spawn(e.to_string()))?;
+    let mut child =
+        spawn_retrying_on_text_busy(&mut cmd).map_err(|e| HostError::Spawn(e.to_string()))?;
 
-    // Poll for exit with a deadline, then read the child's pipes directly.
+    // Drain stdout/stderr on background threads concurrently with the poll
+    // loop below. Without this, a script that writes more than the OS pipe
+    // buffer (commonly 64 KiB) before exiting blocks on its own `write()`
+    // waiting for us to read — but the loop only calls `try_wait` (it never
+    // reads the pipes), so any legitimately-larger-but-well-behaved result
+    // set would always stall for the *entire* timeout and then be discarded,
+    // instead of completing quickly.
+    let stdout_reader = child.stdout.take().map(spawn_reader);
+    let stderr_reader = child.stderr.take().map(spawn_reader);
+
+    // Poll for exit with a deadline, then join the reader threads.
     // Do NOT call `wait_with_output()` after `try_wait()` has already reaped the
     // process — the second wait can intermittently fail with ECHILD ("No child
     // processes"), which previously misreported a non-zero exit as a spawn error
@@ -95,15 +136,12 @@ pub fn run_query(
         }
     };
 
-    // The process has exited, so its output sits in the pipe buffers; read it.
-    let mut stdout = String::new();
-    let mut stderr = String::new();
-    if let Some(mut out) = child.stdout.take() {
-        let _ = out.read_to_string(&mut stdout);
-    }
-    if let Some(mut err) = child.stderr.take() {
-        let _ = err.read_to_string(&mut stderr);
-    }
+    // The process has exited; the reader threads finish (pipes hit EOF) and
+    // hand back whatever they collected.
+    let stdout_bytes = join_reader(stdout_reader);
+    let stderr_bytes = join_reader(stderr_reader);
+    let stdout = String::from_utf8_lossy(&stdout_bytes).into_owned();
+    let stderr = String::from_utf8_lossy(&stderr_bytes).into_owned();
 
     if !status.success() {
         return Err(HostError::NonZeroExit(stderr.trim().to_string()));
@@ -115,6 +153,22 @@ pub fn run_query(
     }
     serde_json::from_str::<Vec<ExtensionResult>>(trimmed)
         .map_err(|e| HostError::BadOutput(e.to_string()))
+}
+
+/// Spawn a background thread that reads a pipe to completion. Used to drain
+/// a child's stdout/stderr concurrently with the deadline-bounded poll loop.
+fn spawn_reader(mut pipe: impl Read + Send + 'static) -> JoinHandle<Vec<u8>> {
+    std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        let _ = pipe.read_to_end(&mut buf);
+        buf
+    })
+}
+
+/// Join a reader thread spawned by [`spawn_reader`], discarding the bytes if
+/// the thread panicked.
+fn join_reader(handle: Option<JoinHandle<Vec<u8>>>) -> Vec<u8> {
+    handle.and_then(|h| h.join().ok()).unwrap_or_default()
 }
 
 // These tests build `#!/bin/sh` script extensions and `chmod +x` them, so they
@@ -177,5 +231,30 @@ mod tests {
             }
         }
         panic!("script exiting non-zero was never classified as NonZeroExit");
+    }
+
+    #[test]
+    fn large_stdout_does_not_stall_until_timeout() {
+        // Regression: stdout/stderr were only read *after* the child exited, so
+        // a script writing more than the OS pipe buffer (commonly 64 KiB)
+        // before exiting would block on its own `write()` — the poll loop only
+        // called `try_wait` and never drained the pipes, so any legitimately
+        // large-but-well-behaved result set always stalled for the full
+        // timeout and was then discarded instead of returning promptly.
+        let dir = tempfile::tempdir().unwrap();
+        // Emit a JSON array with ~2000 rows (comfortably over 64 KiB) then exit.
+        let ep = write_script(
+            dir.path(),
+            "big.sh",
+            "#!/bin/sh\nprintf '['\nfor i in $(seq 1 2000); do\n  [ \"$i\" -gt 1 ] && printf ','\n  printf '{\"title\":\"row-%04d-XXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXX\"}' \"$i\"\ndone\nprintf ']'\n",
+        );
+        let start = std::time::Instant::now();
+        let results = run_query(dir.path(), &ep, "x", Duration::from_secs(5)).unwrap();
+        assert_eq!(results.len(), 2000);
+        assert!(
+            start.elapsed() < Duration::from_secs(2),
+            "should complete almost immediately, not stall until the timeout: {:?}",
+            start.elapsed()
+        );
     }
 }

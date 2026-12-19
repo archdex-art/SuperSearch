@@ -17,6 +17,7 @@
 
 use std::path::{Path, PathBuf};
 
+use tokio::io::AsyncWriteExt;
 use tokio::sync::mpsc;
 use tracing::{debug, error, info};
 
@@ -45,6 +46,10 @@ struct Segment {
     path: PathBuf,
     /// Current write offset within the segment.
     write_offset: usize,
+    /// Bytes already persisted to disk (via `flush`). Only `buffer[flushed_offset..write_offset]`
+    /// needs to be written on the next flush — never the whole buffer, or flushing
+    /// after every entry would cost O(n^2) disk I/O to fill one segment.
+    flushed_offset: usize,
     /// Maximum size of this segment.
     capacity: usize,
     /// The backing buffer. In production this would be an mmap region;
@@ -64,6 +69,7 @@ impl Segment {
         Self {
             path,
             write_offset: 0,
+            flushed_offset: 0,
             capacity,
             buffer: Vec::with_capacity(capacity),
             first_sequence: None,
@@ -75,8 +81,8 @@ impl Segment {
     /// Attempt to write an entry's serialized bytes into this segment.
     /// Returns `Err(WriterError::SegmentFull)` if there's insufficient space.
     fn write(&mut self, entry: &JournalEntry) -> Result<usize, WriterError> {
-        let serialized = bincode::serialize(entry)
-            .map_err(|e| WriterError::Serialization(e.to_string()))?;
+        let serialized =
+            bincode::serialize(entry).map_err(|e| WriterError::Serialization(e.to_string()))?;
 
         let entry_size = serialized.len();
         // 4-byte length prefix for framing.
@@ -87,7 +93,8 @@ impl Segment {
         }
 
         // Write length-prefixed frame.
-        self.buffer.extend_from_slice(&(entry_size as u32).to_le_bytes());
+        self.buffer
+            .extend_from_slice(&(entry_size as u32).to_le_bytes());
         self.buffer.extend_from_slice(&serialized);
         self.write_offset += total_size;
 
@@ -124,12 +131,17 @@ impl JournalSender {
     /// Send an entry to the journal. Non-blocking; returns error if the
     /// writer's channel is full (backpressure signal).
     pub fn send(&self, entry: JournalEntry) -> Result<(), WriterError> {
-        self.tx.try_send(entry).map_err(|_| WriterError::ChannelClosed)
+        self.tx
+            .try_send(entry)
+            .map_err(|_| WriterError::ChannelClosed)
     }
 
     /// Async send that waits for channel capacity.
     pub async fn send_async(&self, entry: JournalEntry) -> Result<(), WriterError> {
-        self.tx.send(entry).await.map_err(|_| WriterError::ChannelClosed)
+        self.tx
+            .send(entry)
+            .await
+            .map_err(|_| WriterError::ChannelClosed)
     }
 }
 
@@ -157,10 +169,7 @@ impl JournalWriter {
     ///
     /// `channel_capacity`: buffer size for the MPSC channel. 4096 entries
     /// provides ~100ms of buffering at 40K entries/sec throughput.
-    pub fn new(
-        journal_dir: impl AsRef<Path>,
-        channel_capacity: usize,
-    ) -> (Self, JournalSender) {
+    pub fn new(journal_dir: impl AsRef<Path>, channel_capacity: usize) -> (Self, JournalSender) {
         let journal_dir = journal_dir.as_ref().to_path_buf();
         let (tx, rx) = mpsc::channel(channel_capacity);
 
@@ -195,7 +204,10 @@ impl JournalWriter {
             let entry = match self.rx.recv().await {
                 Some(e) => e,
                 None => {
-                    info!(total = self.total_entries, "Channel closed — writer shutting down");
+                    info!(
+                        total = self.total_entries,
+                        "Channel closed — writer shutting down"
+                    );
                     self.flush().await?;
                     return Ok(());
                 }
@@ -237,7 +249,11 @@ impl JournalWriter {
             Ok(_bytes) => {
                 self.total_entries += 1;
                 if self.total_entries.is_multiple_of(10_000) {
-                    debug!(total = self.total_entries, bytes_used = self.active_segment.write_offset, "Journal progress");
+                    debug!(
+                        total = self.total_entries,
+                        bytes_used = self.active_segment.write_offset,
+                        "Journal progress"
+                    );
                 }
                 Ok(())
             }
@@ -257,7 +273,9 @@ impl JournalWriter {
 
     /// Seal the active segment and create a new one.
     async fn rotate_segment(&mut self) -> Result<(), WriterError> {
-        // Seal the current segment.
+        // Persist any bytes not yet flushed before sealing.
+        self.flush().await?;
+
         self.active_segment.seal();
         let sealed_path = self.active_segment.path.clone();
         info!(
@@ -266,31 +284,43 @@ impl JournalWriter {
                       self.active_segment.first_sequence.unwrap_or(0) + 1,
             "Segment sealed"
         );
-
-        // Persist sealed segment to disk.
-        tokio::fs::write(&sealed_path, &self.active_segment.buffer).await?;
         self.sealed_segments.push(sealed_path);
 
         // Create new segment.
         self.segment_counter += 1;
-        let new_path = self.journal_dir.join(
-            format!("segment_{:06}.journal", self.segment_counter)
-        );
+        let new_path = self
+            .journal_dir
+            .join(format!("segment_{:06}.journal", self.segment_counter));
         self.active_segment = Segment::new(new_path, self.segment_capacity);
 
         Ok(())
     }
 
-    /// Flush the active segment to disk.
+    /// Flush unpersisted bytes of the active segment to disk.
+    ///
+    /// Appends only the delta since the last flush (`buffer[flushed_offset..write_offset]`)
+    /// rather than rewriting the whole segment buffer — the segment can grow up to
+    /// `segment_capacity` (default 64 MiB), so re-writing it from byte 0 on every
+    /// flush (which happens whenever the writer catches up with the channel, i.e.
+    /// potentially after every single entry) would cost O(n^2) total disk I/O to
+    /// fill one segment.
     async fn flush(&mut self) -> Result<(), WriterError> {
-        if self.active_segment.write_offset > 0 {
-            tokio::fs::write(
-                &self.active_segment.path,
-                &self.active_segment.buffer,
-            ).await?;
+        let seg = &mut self.active_segment;
+        if seg.write_offset > seg.flushed_offset {
+            let delta = &seg.buffer[seg.flushed_offset..seg.write_offset];
+            let mut file = tokio::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(&seg.path)
+                .await?;
+            file.write_all(delta).await?;
+            file.flush().await?;
+            let flushed_bytes = delta.len();
+            seg.flushed_offset = seg.write_offset;
             info!(
-                path = %self.active_segment.path.display(),
-                bytes = self.active_segment.write_offset,
+                path = %seg.path.display(),
+                bytes = flushed_bytes,
+                total = seg.write_offset,
                 "Flushed active segment"
             );
         }
@@ -298,10 +328,14 @@ impl JournalWriter {
     }
 
     /// Returns the total number of entries written.
-    pub fn total_entries(&self) -> u64 { self.total_entries }
+    pub fn total_entries(&self) -> u64 {
+        self.total_entries
+    }
 
     /// Returns paths to all sealed segments (for compaction).
-    pub fn sealed_segments(&self) -> &[PathBuf] { &self.sealed_segments }
+    pub fn sealed_segments(&self) -> &[PathBuf] {
+        &self.sealed_segments
+    }
 }
 
 #[cfg(test)]
@@ -333,6 +367,8 @@ mod tests {
         let reader = JournalReader::new(dir.path(), true);
         let entries = reader.read_all().await.unwrap();
         assert_eq!(entries.len(), 5);
-        assert!(entries.iter().all(|e| e.kind == EntryKind::OsAutomationResult));
+        assert!(entries
+            .iter()
+            .all(|e| e.kind == EntryKind::OsAutomationResult));
     }
 }

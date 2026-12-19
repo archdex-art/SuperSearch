@@ -3,16 +3,20 @@
 //! Tauri v2 application entry point. Boots the Rust runtime kernel,
 //! extracts thread-safe handles for IPC, and launches the WebView.
 
-mod state;
-mod settings;
-mod commands;
+pub mod state;
+pub mod settings;
+pub mod commands;
+pub mod launcher;
+pub mod launcher_actions;
+pub mod shortcuts;
+pub mod app_icons;
 
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Instant;
-use tracing::{error, info};
+use tracing::{error, info, warn};
 
 use tauri::{Emitter, Manager};
-use tauri_plugin_global_shortcut::{GlobalShortcutExt, ShortcutState};
 
 use supersearch_runtime::extension::ExtensionRegistry;
 use supersearch_runtime::kernel::runtime::{RuntimeKernel, KernelConfig};
@@ -60,11 +64,24 @@ fn default_journal_dir() -> String {
         .into_owned()
 }
 
-/// Make the palette behave like a system overlay: it joins every Space *and*
-/// floats over full-screen apps. `CanJoinAllSpaces` (set elsewhere via
-/// `set_visible_on_all_workspaces`) handles normal Spaces, but a full-screen
-/// app is its own Space, so the window also needs `FullScreenAuxiliary` — a
-/// collection-behavior flag Tauri doesn't expose, so we set it on the NSWindow.
+/// Make the palette behave like a system overlay: it joins every Space, floats
+/// over full-screen apps, *and* sits at a high enough window level to actually
+/// draw on top of them.
+///
+/// Two things are required and both are set here (Tauri exposes neither):
+/// 1. **Collection behavior** — `CanJoinAllSpaces` lets the window follow the
+///    active Space; `FullScreenAuxiliary` lets it attach to a full-screen app's
+///    Space (which is otherwise isolated). `set_visible_on_all_workspaces` only
+///    sets the first flag.
+/// 2. **A high window level** — `set_always_on_top(true)` only raises the window
+///    to `NSFloatingWindowLevel` (3), which is *not* high enough to composite
+///    above a full-screen app; the window silently stays behind it. Spotlight-
+///    style overlays need `NSStatusWindowLevel` (25), i.e. the menu-bar level.
+///    That's why the caller must NOT also call `set_always_on_top` — its async
+///    `setLevel:` would otherwise clobber this one back down to 3.
+///
+/// Re-asserted on every summon (see `show_palette`) because macOS can reset a
+/// window's level/behavior when it is ordered out and back across Spaces.
 #[cfg(target_os = "macos")]
 fn enable_fullscreen_overlay(window: &tauri::WebviewWindow) {
     use objc2::msg_send;
@@ -73,17 +90,25 @@ fn enable_fullscreen_overlay(window: &tauri::WebviewWindow) {
     // NSWindowCollectionBehavior bit flags (AppKit).
     const NS_CAN_JOIN_ALL_SPACES: usize = 1 << 0;
     const NS_FULLSCREEN_AUXILIARY: usize = 1 << 8;
+    // NSStatusWindowLevel — the menu-bar level (CGWindowLevelForKey of
+    // kCGStatusWindowLevelKey == 25 on all current macOS). High enough to draw
+    // over a full-screen app's content, low enough to stay below system alerts.
+    const NS_STATUS_WINDOW_LEVEL: isize = 25;
 
     match window.ns_window() {
         Ok(ptr) => {
             let ns_window = ptr as *mut AnyObject;
             // SAFETY: `ns_window` is a valid NSWindow pointer owned by the
             // window for its lifetime; we only read and re-set its collection
-            // behavior (a plain bitmask), adding flags without dropping any.
+            // behavior (a plain bitmask, adding flags without dropping any) and
+            // its window level (a plain NSInteger). This runs on the main
+            // thread (Tauri `setup` / the summon handler), where AppKit window
+            // mutation is required.
             unsafe {
                 let current: usize = msg_send![ns_window, collectionBehavior];
                 let behavior = current | NS_CAN_JOIN_ALL_SPACES | NS_FULLSCREEN_AUXILIARY;
                 let _: () = msg_send![ns_window, setCollectionBehavior: behavior];
+                let _: () = msg_send![ns_window, setLevel: NS_STATUS_WINDOW_LEVEL];
             }
         }
         Err(e) => error!(error = %e, "Could not access NSWindow for overlay setup"),
@@ -150,8 +175,187 @@ fn request_accessibility() {
 #[cfg(not(target_os = "macos"))]
 fn enable_fullscreen_overlay(_window: &tauri::WebviewWindow) {}
 
+/// Bring the whole app to the front, not just the window.
+///
+/// The palette runs under `ActivationPolicy::Accessory` (no Dock icon), and
+/// accessory apps are the one case where `WebviewWindow::set_focus()` alone
+/// is unreliable on macOS: `set_focus()` calls `makeKeyAndOrderFront:` on the
+/// *window*, but doesn't activate the *process* — when a background global
+/// hotkey summons an accessory app while a different app currently holds
+/// focus, AppKit can leave the window visually shown yet not actually key,
+/// so it never receives keyboard input (looks exactly like "the hotkey
+/// didn't do anything"). `activateIgnoringOtherApps:` is the process-level
+/// activation `set_focus()` doesn't do on its own.
+#[cfg(target_os = "macos")]
+fn activate_app(_window: &tauri::WebviewWindow) {
+    use objc2::msg_send;
+    use objc2::runtime::AnyObject;
+
+    // SAFETY: `sharedApplication` returns the process-wide singleton
+    // `NSApplication` instance, always valid once AppKit is initialized
+    // (guaranteed by the time `setup`/hotkey handlers run). `true` is a
+    // plain `BOOL` argument; this call has no other side effects besides
+    // the documented app-activation behavior.
+    unsafe {
+        let cls = objc2::class!(NSApplication);
+        let app: *mut AnyObject = msg_send![cls, sharedApplication];
+        let _: () = msg_send![app, activateIgnoringOtherApps: true];
+    }
+}
+
+/// Windows has the same structural problem `activateIgnoringOtherApps:`
+/// solves on macOS, with a Windows-specific cause: `SetForegroundWindow`
+/// (what `WebviewWindow::set_focus()` calls under the hood) is refused by
+/// the OS for any process that isn't already the foreground process, unless
+/// that process's input queue is attached to the current foreground
+/// window's — a documented Win32 restriction meant to stop background apps
+/// from stealing focus. A global hotkey summon is *exactly* that case (a
+/// backgrounded accessory app, summoned while some other app has focus), so
+/// `set_focus()` alone silently leaves the palette visible but keyless, same
+/// as the macOS failure mode. `AttachThreadInput` temporarily joins our
+/// input queue to the foreground window's so `SetForegroundWindow` is
+/// allowed to succeed, then detaches.
+#[cfg(target_os = "windows")]
+fn activate_app(window: &tauri::WebviewWindow) {
+    use windows::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
+    use windows::Win32::UI::WindowsAndMessaging::{
+        GetForegroundWindow, GetWindowThreadProcessId, SetForegroundWindow,
+    };
+
+    let Ok(hwnd) = window.hwnd() else { return };
+    // SAFETY: plain Win32 calls on handles/thread ids the API hands back;
+    // `AttachThreadInput`'s detach (third arg `false`) always runs after a
+    // successful attach, so we never leave the input queues joined.
+    unsafe {
+        let foreground = GetForegroundWindow();
+        let current_thread = GetCurrentThreadId();
+        let foreground_thread = GetWindowThreadProcessId(foreground, None);
+        let attached = foreground_thread != 0
+            && foreground_thread != current_thread
+            && AttachThreadInput(current_thread, foreground_thread, true).as_bool();
+        let _ = SetForegroundWindow(hwnd);
+        if attached {
+            let _ = AttachThreadInput(current_thread, foreground_thread, false);
+        }
+    }
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "windows")))]
+fn activate_app(_window: &tauri::WebviewWindow) {}
+
+/// Opt this process out of App Nap for the app's whole lifetime.
+///
+/// The palette is a Dock-less accessory app that spends nearly all of its
+/// time with a hidden (or transparent) window — exactly the profile macOS
+/// App Nap targets. When napped, the WebView's timers and rAF callbacks are
+/// suspended, which (a) freezes the exit animation mid-close so the
+/// `hide_window` handoff never completes (see [`CloseHandoff`]), and (b)
+/// leaves a freshly summoned window blank until the process fully wakes. A
+/// summon-anything-instantly launcher must stay ready while backgrounded,
+/// so take a permanent `NSProcessInfo` activity assertion. The
+/// `AllowingIdleSystemSleep` variant only exempts the app from App Nap /
+/// timer coalescing — it does NOT keep the machine awake.
+#[cfg(target_os = "macos")]
+fn disable_app_nap() {
+    use objc2::msg_send;
+    use objc2::runtime::AnyObject;
+
+    // NSActivityUserInitiatedAllowingIdleSystemSleep =
+    //   NSActivityUserInitiated (0x00FFFFFF) & ~NSActivityIdleSystemSleepDisabled (1 << 20)
+    const USER_INITIATED_ALLOWING_IDLE_SYSTEM_SLEEP: u64 = 0x00FF_FFFF & !(1u64 << 20);
+
+    // SAFETY: standard Foundation calls on the process-wide NSProcessInfo
+    // singleton. The returned activity token is retained and deliberately
+    // leaked — the assertion must hold for the app's entire lifetime, and
+    // releasing it would re-enable App Nap.
+    unsafe {
+        let reason: *mut AnyObject = msg_send![
+            objc2::class!(NSString),
+            stringWithUTF8String: c"SuperSearch global hotkey must stay responsive".as_ptr()
+        ];
+        let process_info: *mut AnyObject = msg_send![objc2::class!(NSProcessInfo), processInfo];
+        let activity: *mut AnyObject = msg_send![
+            process_info,
+            beginActivityWithOptions: USER_INITIATED_ALLOWING_IDLE_SYSTEM_SLEEP,
+            reason: reason
+        ];
+        let _: *mut AnyObject = msg_send![activity, retain];
+    }
+    info!("App Nap disabled for the process lifetime");
+}
+
+/// Tracks the animated-close handoff between Rust and the webview.
+///
+/// Dismissal is a two-step protocol: Rust emits a close/toggle event, the
+/// frontend plays its ~150ms exit animation, and only then invokes
+/// `hide_window` to order the native window out. That protocol has a failure
+/// mode nothing used to guard: macOS can suspend the webview's timers and
+/// rAF callbacks (App Nap, occlusion, system sleep) *between* the two steps,
+/// so the exit animation never finishes and `hide_window` never arrives. The
+/// window is then stuck `is_visible() == true` while drawing nothing, and —
+/// because `toggle_palette` used visibility alone to pick a branch — every
+/// subsequent hotkey press emitted another close request into the suspended
+/// webview instead of summoning. User-visible as "the hotkey stopped
+/// working", followed by the palette flickering open/closed by itself when
+/// the webview later resumes and flushes the backlog.
+///
+/// `epoch` is bumped whenever the handoff resolves (frontend calls
+/// `hide_window`, or a summon supersedes the close). A watchdog armed at
+/// emit time force-hides the window if the epoch hasn't moved by its
+/// deadline, so a suspended frontend can no longer wedge the palette.
+struct CloseHandoff {
+    epoch: AtomicU64,
+}
+
+/// How long the frontend gets to finish its exit animation and call
+/// `hide_window` before Rust assumes the webview is suspended and hides the
+/// window itself. Generous next to the ~150ms animation, small enough that
+/// a wedged palette recovers before the user's next summon attempt.
+const CLOSE_HANDOFF_DEADLINE: std::time::Duration = std::time::Duration::from_millis(800);
+
+/// Mark the close handoff resolved (see [`CloseHandoff`]): cancels any armed
+/// watchdog by advancing the epoch. Called from `hide_window` (frontend
+/// completed the close) and `show_palette` (a summon superseded it).
+pub(crate) fn resolve_close_handoff(app: &tauri::AppHandle) {
+    if let Some(handoff) = app.try_state::<Arc<CloseHandoff>>() {
+        handoff.epoch.fetch_add(1, Ordering::SeqCst);
+    }
+}
+
+/// Arm the close watchdog: if the frontend hasn't resolved the handoff
+/// within [`CLOSE_HANDOFF_DEADLINE`], force-hide the window natively so the
+/// palette can't get stuck invisible-but-"visible" (see [`CloseHandoff`]).
+fn arm_close_watchdog(app: &tauri::AppHandle) {
+    let Some(handoff) = app.try_state::<Arc<CloseHandoff>>() else { return };
+    let armed_epoch = handoff.epoch.load(Ordering::SeqCst);
+    let app = app.clone();
+    tauri::async_runtime::spawn(async move {
+        tokio::time::sleep(CLOSE_HANDOFF_DEADLINE).await;
+        let Some(handoff) = app.try_state::<Arc<CloseHandoff>>() else { return };
+        if handoff.epoch.load(Ordering::SeqCst) != armed_epoch {
+            return; // frontend answered (or a summon superseded the close)
+        }
+        if let Some(window) = app.get_webview_window("main") {
+            if window.is_visible().unwrap_or(false) {
+                warn!(
+                    "Frontend never completed the close handoff (webview suspended?) — force-hiding the palette"
+                );
+                let _ = window.hide();
+            }
+        }
+    });
+}
+
 /// Show, center, and focus the palette, then tell the UI to reset its input.
 fn show_palette(window: &tauri::WebviewWindow) {
+    // A summon supersedes any in-flight close handoff — cancel its watchdog
+    // so it can't hide the window we're about to show.
+    resolve_close_handoff(window.app_handle());
+    // Re-assert the overlay collection-behavior + high window level every time:
+    // macOS can drop them when the window is ordered out and back across
+    // Spaces, which would make the palette fall behind a full-screen app.
+    enable_fullscreen_overlay(window);
+    activate_app(window);
     let _ = window.center();
     let _ = window.show();
     let _ = window.set_focus();
@@ -162,29 +366,135 @@ fn show_palette(window: &tauri::WebviewWindow) {
 /// Toggle palette visibility (the global-shortcut action).
 fn toggle_palette(app: &tauri::AppHandle) {
     if let Some(window) = app.get_webview_window("main") {
-        if window.is_visible().unwrap_or(false) {
-            let _ = window.hide();
+        let visible = window.is_visible().unwrap_or(false);
+        let focused = window.is_focused().unwrap_or(false);
+        info!(visible, focused, "Toggle hotkey fired");
+        if visible && focused {
+            // `window.is_visible()` stays true for the whole ~150ms exit
+            // animation (the real `window.hide()` only happens once the
+            // frontend's `hide_window` call lands), so a second hotkey press
+            // during that window can't be told apart from "genuinely open"
+            // here. Emit a distinct event so the frontend — which *does*
+            // know whether it's mid-close — can decide: cancel back open, or
+            // finish closing. See the "toggle-request" listener in App.tsx.
+            let _ = window.emit("supersearch://toggle-request", ());
+            arm_close_watchdog(app);
         } else {
+            // Not visible — or "visible" without focus, which is one of two
+            // stale states, and both want a fresh summon rather than a close
+            // request: (a) the user moved focus elsewhere while hide-on-blur
+            // is off, so the hotkey should bring the palette back to front,
+            // Spotlight-style; (b) the frontend stalled mid-close (webview
+            // suspended before the exit animation finished — see
+            // [`CloseHandoff`]) leaving a phantom "visible" window that a
+            // close request would wedge even further. A genuinely open
+            // palette is always the focused window, so `visible && !focused`
+            // can never be the ordinary open state.
             show_palette(&window);
         }
     }
 }
 
-/// Register `shortcut` as the global summon/dismiss hotkey (fires on key-down).
-pub(crate) fn register_toggle(app: &tauri::AppHandle, shortcut: &str) -> Result<(), String> {
-    app.global_shortcut()
-        .on_shortcut(shortcut, |app, _shortcut, event| {
-            if event.state == ShortcutState::Pressed {
-                toggle_palette(app);
-            }
-        })
-        .map_err(|e| e.to_string())
+/// True if `shortcut` is one of the combos macOS reserves for itself under
+/// System Settings → Keyboard → Keyboard Shortcuts → Input Sources
+/// ("Select the previous/next input source": Control+Space and
+/// Control+Option+Space by default). Those are handled by a system-level
+/// Symbolic Hotkey that can intercept the keypress *before* it ever reaches
+/// a third-party global-shortcut registration — the OS-level race isn't
+/// something app code can win consistently, so the win rate ends up
+/// depending on focus/input-method state and looks like "the hotkey
+/// sometimes just doesn't fire." Refusing the binding outright beats
+/// accepting one that will flake in the field.
+#[cfg(target_os = "macos")]
+pub(crate) fn is_reserved_macos_shortcut(shortcut: &str) -> bool {
+    let mut mods: Vec<&str> = Vec::new();
+    let mut key = "";
+    for part in shortcut.split('+') {
+        match part.trim().to_ascii_lowercase().as_str() {
+            "control" | "ctrl" => mods.push("control"),
+            "alt" | "option" => mods.push("alt"),
+            "shift" => mods.push("shift"),
+            "super" | "cmd" | "command" | "meta" | "commandorcontrol" | "cmdorctrl" => mods.push("super"),
+            _ => key = part.trim(),
+        }
+    }
+    mods.sort_unstable();
+    mods.dedup();
+    key.eq_ignore_ascii_case("space") && (mods == ["control"] || mods == ["alt", "control"])
 }
 
-/// Atomically swap the global hotkey when the user rebinds it in settings.
-pub(crate) fn rebind_toggle(app: &tauri::AppHandle, old: &str, new: &str) -> Result<(), String> {
-    let _ = app.global_shortcut().unregister(old);
-    register_toggle(app, new)
+#[cfg(not(target_os = "macos"))]
+pub(crate) fn is_reserved_macos_shortcut(_shortcut: &str) -> bool {
+    false
+}
+
+
+/// Switch the app to a normal, Dock-visible activation policy. Called while
+/// the settings window is open — the palette itself stays an accessory
+/// (Dock-less) app the rest of the time, but its preferences window should
+/// behave like an ordinary window: focusable via ⌘-Tab, closable, with a
+/// Dock icon. No-op on non-macOS (Dock/activation policy is a macOS concept;
+/// other platforms show a normal taskbar window regardless).
+#[cfg(target_os = "macos")]
+fn set_activation_policy_regular(app: &tauri::AppHandle) {
+    let _ = app.set_activation_policy(tauri::ActivationPolicy::Regular);
+}
+#[cfg(not(target_os = "macos"))]
+fn set_activation_policy_regular(_app: &tauri::AppHandle) {}
+
+/// Drop back to the accessory (Dock-less) policy once nothing needs a Dock
+/// icon anymore. See [`set_activation_policy_regular`].
+#[cfg(target_os = "macos")]
+fn set_activation_policy_accessory(app: &tauri::AppHandle) {
+    let _ = app.set_activation_policy(tauri::ActivationPolicy::Accessory);
+}
+#[cfg(not(target_os = "macos"))]
+fn set_activation_policy_accessory(_app: &tauri::AppHandle) {}
+
+/// Open (or focus, if already open) the settings window. Lazily built on
+/// first call — most sessions never open it, so there's no reason to pay
+/// for a second WebView at every launch. Decorated and resizable, unlike
+/// the frameless palette `main` window: this one is a normal preferences
+/// window, not a Spotlight-style overlay.
+pub(crate) fn open_settings_window(app: &tauri::AppHandle) -> tauri::Result<()> {
+    if let Some(window) = app.get_webview_window("settings") {
+        set_activation_policy_regular(app);
+        window.show()?;
+        window.set_focus()?;
+        return Ok(());
+    }
+
+    let window = tauri::WebviewWindowBuilder::new(
+        app,
+        "settings",
+        tauri::WebviewUrl::App("settings.html".into()),
+    )
+    .title("SuperSearch Settings")
+    .inner_size(760.0, 560.0)
+    .min_inner_size(640.0, 460.0)
+    .resizable(true)
+    .decorations(true)
+    .transparent(false)
+    .accept_first_mouse(true)
+    .build()?;
+
+    set_activation_policy_regular(app);
+
+    // Hide (don't destroy) on close so the selected section/scroll position
+    // survive a reopen, cheaply — and only then drop back to an accessory
+    // app, so the Dock icon disappears exactly when nothing needs it.
+    let app_handle = app.clone();
+    window.on_window_event(move |event| {
+        if let tauri::WindowEvent::CloseRequested { api, .. } = event {
+            api.prevent_close();
+            if let Some(w) = app_handle.get_webview_window("settings") {
+                let _ = w.hide();
+            }
+            set_activation_policy_accessory(&app_handle);
+        }
+    });
+
+    Ok(())
 }
 
 /// Build and configure the Tauri application.
@@ -207,7 +517,7 @@ pub fn run() {
         .compact()
         .init();
 
-    info!("SuperSearch v0.1.0 starting");
+    info!("SuperSearch v{} starting", env!("CARGO_PKG_VERSION"));
 
     // 2. Boot the runtime kernel.
     // Anchor the journal to an absolute path under the user's data dir. A
@@ -226,13 +536,40 @@ pub fn run() {
     let app_state = AppState::from_kernel(&kernel, boot_ms);
 
     // 4. Build the Tauri app.
+    //
+    // `single_instance` MUST be the first plugin registered (Tauri's own
+    // recommendation) and is the actual fix for a very real class of bug: a
+    // second `SuperSearch.app`/`cargo tauri dev` launch used to start a
+    // *second, fully independent process* — its own `SettingsStore` loaded
+    // once from disk at its own boot time, its own attempt at registering
+    // the same global hotkey. With two processes racing for one hotkey and
+    // each caching its own now-divergent settings snapshot in memory,
+    // picking a new accent color in one process's Settings window persisted
+    // correctly to disk, but the *other*, still-running process never
+    // re-read it — so summoning "the palette" could nondeterministically
+    // show either process's window depending on which one's hotkey
+    // registration the OS honored that time, and interacting with the stale
+    // one (e.g. toggling an unrelated setting) would spread its own outdated
+    // `accent_color` right back over the correct value on disk. This isn't
+    // a race *within* one process (see `SettingsStore::set`'s `rev` guard
+    // for that one) — it's two independent processes with no shared memory
+    // at all, which no amount of in-process ordering can fix. A second
+    // launch now just re-summons the one real instance's palette instead of
+    // starting a competing process.
     let builder = tauri::Builder::default()
+        .manage(Arc::new(CloseHandoff { epoch: AtomicU64::new(0) }))
+        .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
+            if let Some(window) = app.get_webview_window("main") {
+                show_palette(&window);
+            }
+        }))
         .plugin(tauri_plugin_global_shortcut::Builder::new().build())
         .plugin(tauri_plugin_dialog::init())
         .manage(app_state)
         .invoke_handler(tauri::generate_handler![
             commands::actions::execute_action,
             commands::window::hide_window,
+            commands::window::open_settings_window,
             commands::telemetry::get_telemetry,
             commands::search::search_query,
             commands::agent::agent_query,
@@ -244,10 +581,26 @@ pub fn run() {
             commands::extensions::set_extension_trusted,
             commands::extensions::query_extensions,
             commands::extensions::execute_extension_action,
+            commands::extensions::launch_extension,
+            commands::extensions::pick_extension_dir,
             commands::settings::get_settings,
             commands::settings::update_settings,
+            commands::settings::validate_shortcut,
             commands::journal::get_journal_summary,
             commands::updater::check_for_updates,
+            commands::launcher::get_launcher_state,
+            commands::launcher::update_launcher,
+            commands::launcher::reset_launcher,
+            commands::launcher::list_launcher_commands,
+            commands::launcher::execute_launcher_action,
+            commands::calculator::open_calculator,
+            shortcuts::get_shortcut_status,
+            shortcuts::set_command_shortcut,
+            shortcuts::begin_shortcut_capture,
+            shortcuts::end_shortcut_capture,
+            shortcuts::get_launcher_notice,
+            shortcuts::acknowledge_launcher_notice,
+            app_icons::get_application_icon,
         ]);
 
     // Auto-update is opt-in (off by default). The updater plugin eagerly
@@ -261,6 +614,11 @@ pub fn run() {
         // Spotlight-style dismiss: hide the palette when it loses focus
         // (e.g. the user clicks another app), if enabled in settings.
         .on_window_event(|window, event| {
+            if matches!(event, tauri::WindowEvent::Destroyed | tauri::WindowEvent::Focused(false)) {
+                if let Some(registry) = window.app_handle().try_state::<shortcuts::ShortcutRegistry>() {
+                    let _ = registry.end_capture(window.app_handle(), window.label(), None);
+                }
+            }
             if let tauri::WindowEvent::Focused(false) = event {
                 if window.label() == "main" {
                     let hide_on_blur = window
@@ -269,7 +627,10 @@ pub fn run() {
                         .map(|s| s.get().hide_on_blur)
                         .unwrap_or(false);
                     if hide_on_blur {
-                        let _ = window.hide();
+                        // Same animated-close handoff as the hotkey toggle —
+                        // losing focus shouldn't snap the window away instantly.
+                        let _ = window.emit("supersearch://request-close", ());
+                        arm_close_watchdog(window.app_handle());
                     }
                 }
             }
@@ -282,6 +643,11 @@ pub fn run() {
             #[cfg(target_os = "macos")]
             {
                 app.set_activation_policy(tauri::ActivationPolicy::Accessory);
+
+                // Keep the webview's timers/rAF alive while backgrounded —
+                // App Nap suspension is what wedged the animated-close
+                // handoff and made summons paint blank. See `disable_app_nap`.
+                disable_app_nap();
 
                 // Request the *Accessibility* permission keystroke synthesis
                 // needs (app commands, lock via keystroke, etc.). The old
@@ -302,14 +668,12 @@ pub fn run() {
 
             // Load persisted settings (hotkey, hide-on-blur, theme).
             let settings_store = Arc::new(SettingsStore::load(data_dir.clone()));
-            let settings = settings_store.get();
-            app.manage(settings_store);
+            app.manage(Arc::new(launcher::LauncherStore::load(data_dir.clone())));
+            app.manage(shortcuts::ShortcutRegistry::default());
+            app.manage(app_icons::AppIconCache::default());
+            app.manage(settings_store.clone());
 
-            // Register the global summon/dismiss hotkey from settings.
-            match register_toggle(&handle, &settings.toggle_shortcut) {
-                Ok(()) => info!(shortcut = %settings.toggle_shortcut, "Global toggle shortcut registered"),
-                Err(e) => error!(error = %e, shortcut = %settings.toggle_shortcut, "Failed to register global shortcut"),
-            }
+            app.state::<shortcuts::ShortcutRegistry>().initialize(&handle);
 
             // Make the palette overlay the *active* Space instead of living on
             // its own desktop. Without CanJoinAllSpaces (set via this call),
@@ -319,8 +683,11 @@ pub fn run() {
                 if let Err(e) = window.set_visible_on_all_workspaces(true) {
                     error!(error = %e, "Failed to set visible-on-all-workspaces");
                 }
-                let _ = window.set_always_on_top(true);
-                // Also float over full-screen apps (adds FullScreenAuxiliary).
+                // Float over full-screen apps + sit at a high window level.
+                // (Deliberately NOT `set_always_on_top`: it async-sets only
+                // NSFloatingWindowLevel, which would clobber the higher
+                // NSStatusWindowLevel this sets and leave the palette behind
+                // full-screen apps.)
                 enable_fullscreen_overlay(&window);
 
                 // Show the palette once on first launch so the app isn't
@@ -354,4 +721,27 @@ pub fn run() {
         })
         .run(tauri::generate_context!())
         .expect("Failed to run SuperSearch");
+}
+
+#[cfg(all(test, target_os = "macos"))]
+mod reserved_shortcut_tests {
+    use super::is_reserved_macos_shortcut;
+
+    #[test]
+    fn flags_the_input_source_switching_combos() {
+        assert!(is_reserved_macos_shortcut("Control+Space"));
+        assert!(is_reserved_macos_shortcut("Ctrl+Space"));
+        assert!(is_reserved_macos_shortcut("Control+Option+Space"));
+        assert!(is_reserved_macos_shortcut("Control+Alt+Space"));
+        // Modifier order shouldn't matter.
+        assert!(is_reserved_macos_shortcut("Option+Control+Space"));
+    }
+
+    #[test]
+    fn leaves_unrelated_combos_alone() {
+        assert!(!is_reserved_macos_shortcut("Alt+Space"));
+        assert!(!is_reserved_macos_shortcut("CommandOrControl+Space"));
+        assert!(!is_reserved_macos_shortcut("Control+Shift+Space"));
+        assert!(!is_reserved_macos_shortcut("Control+Return"));
+    }
 }

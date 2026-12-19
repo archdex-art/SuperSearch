@@ -7,13 +7,12 @@
 //! Uses `DashMap` for concurrent read-heavy access (plugins checking
 //! capabilities) with infrequent writes (grants/revocations).
 
-
-use std::time::Instant;
 use dashmap::DashMap;
+use std::time::Instant;
 use tracing::info;
 
-use super::token::{CapabilityId, CapabilityToken, Permission};
 use super::namespace::Namespace;
+use super::token::{CapabilityId, CapabilityToken, Permission};
 
 /// Errors from capability registry operations.
 #[derive(Debug, thiserror::Error)]
@@ -61,15 +60,15 @@ impl Default for CapabilityRegistry {
 }
 
 impl CapabilityRegistry {
-    /// Create a new registry with a randomly generated kernel key.
     pub fn new() -> Self {
-        // In production, use `rand::rngs::OsRng` or similar CSPRNG.
-        // For now, use a deterministic key derived from boot time for
-        // reproducibility during testing.
+        // A fresh, unpredictable key per boot. Capability IDs are derived from
+        // this key (see `CapabilityToken::new`); a fixed, compiled-in key would
+        // let anything that can execute in-process precompute IDs for grants it
+        // never received, defeating the "unforgeable" guarantee the token
+        // system advertises.
         let mut key = [0u8; 32];
-        // BLAKE3 hash of a seed — in production replace with OsRng::fill_bytes.
-        let hash = blake3::hash(b"supersearch-runtime-capability-key-seed");
-        key.copy_from_slice(hash.as_bytes());
+        getrandom::getrandom(&mut key)
+            .expect("OS CSPRNG unavailable — cannot generate capability key");
 
         Self {
             grants: DashMap::with_capacity(256),
@@ -116,10 +115,7 @@ impl CapabilityRegistry {
         };
 
         self.grants.insert(id, record);
-        self.by_grantee
-            .entry(grantee.clone())
-            .or_default()
-            .push(id);
+        self.by_grantee.entry(grantee.clone()).or_default().push(id);
 
         info!(
             id = %id,
@@ -216,10 +212,15 @@ impl CapabilityRegistry {
     }
 
     /// Total number of grants (including revoked, for audit purposes).
-    pub fn total_grants(&self) -> usize { self.grants.len() }
+    pub fn total_grants(&self) -> usize {
+        self.grants.len()
+    }
 
     /// Number of currently valid (non-revoked, non-expired) grants.
     pub fn active_grants(&self) -> usize {
-        self.grants.iter().filter(|r| r.value().token.is_valid()).count()
+        self.grants
+            .iter()
+            .filter(|r| r.value().token.is_valid())
+            .count()
     }
 }

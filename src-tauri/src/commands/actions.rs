@@ -6,12 +6,14 @@
 #![allow(clippy::needless_return)]
 
 use std::process::Command;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use serde::{Deserialize, Serialize};
 use tauri::command;
 use tracing::info;
 
 use crate::state::AppState;
+use supersearch_runtime::agent::AgentController;
+use supersearch_runtime::journal::writer::JournalSender;
 use supersearch_runtime::journal::{EntryKind, JournalEntry};
 use supersearch_runtime::platform::StepResult;
 
@@ -22,11 +24,6 @@ const ACTION_TIMEOUT: Duration = Duration::from_secs(15);
 #[derive(Debug, Clone, Deserialize)]
 pub struct ExecuteActionRequest {
     pub action_id: String,
-    /// Whether the caller held a modifier key (e.g. ⌘) when triggering the
-    /// action. Part of the IPC contract; reserved for alternate-execution
-    /// behavior (open-in-background, reveal-in-Finder) — not yet branched on.
-    #[allow(dead_code)]
-    pub with_meta: bool,
 }
 
 /// Structured result returned to the frontend after execution.
@@ -34,6 +31,14 @@ pub struct ExecuteActionRequest {
 pub struct ExecuteActionResponse {
     pub action_id: String,
     pub acknowledged: bool,
+    /// Whether the underlying OS call actually succeeded — distinct from
+    /// `acknowledged` (which just means "we got a response object back").
+    /// The frontend uses this, not `detail`'s ✓/✗ prefix, to decide whether
+    /// to close the palette or surface an error; previously nothing read
+    /// this outcome at all, so a failed `open`/`xdg-open` (bad path, no
+    /// default handler, a sandboxed/offline volume, …) silently closed the
+    /// palette with no feedback — indistinguishable from it doing nothing.
+    pub success: bool,
     pub title: String,
     pub category: String,
     pub detail: String,
@@ -41,10 +46,32 @@ pub struct ExecuteActionResponse {
 }
 
 /// Execute a palette action through real OS automation.
+///
+/// Runs on a blocking thread (`spawn_blocking`) rather than inline on the IPC
+/// caller's thread: a plain (non-`async`) Tauri command runs synchronously on
+/// the thread that delivers the IPC message — the WKWebView main thread on
+/// macOS — so spawning `open`/`osascript`/… inline froze the whole window for
+/// up to `ACTION_TIMEOUT` (15s) on every selection.
 #[command]
-pub fn execute_action(
+pub async fn execute_action(
     request: ExecuteActionRequest,
     state: tauri::State<'_, AppState>,
+) -> Result<ExecuteActionResponse, String> {
+    let agent = state.agent.clone();
+    let boot_instant = state.boot_instant;
+    let journal = state.journal_sender.clone();
+    tokio::task::spawn_blocking(move || run_action(request, &agent, boot_instant, &journal))
+        .await
+        .map_err(|e| format!("action task panicked: {e}"))?
+}
+
+/// The actual (blocking, OS-touching) action pipeline. See `execute_action`'s
+/// doc comment for why this is offloaded to a blocking thread.
+pub(crate) fn run_action(
+    request: ExecuteActionRequest,
+    agent: &AgentController,
+    boot_instant: Instant,
+    journal: &JournalSender,
 ) -> Result<ExecuteActionResponse, String> {
     let action_id = &request.action_id;
     // Bound the payload; a well-formed action id is short (a prefix + a path,
@@ -87,10 +114,11 @@ pub fn execute_action(
         }
     } else if let Some(query) = action_id.strip_prefix("agent:") {
         // Execute via agent.
-        let agent_response = state.agent.process_query(query);
+        let agent_response = agent.process_query(query);
         ExecuteActionResponse {
             action_id: action_id.to_string(),
             acknowledged: true,
+            success: agent_response.success,
             title: agent_response.intent.clone(),
             category: "Agent".into(),
             detail: agent_response.summary.clone(),
@@ -106,11 +134,11 @@ pub fn execute_action(
     if let Ok(payload) = serde_json::to_vec(&response) {
         let journal_entry = JournalEntry::new(
             EntryKind::ToolCallResult,
-            state.boot_instant.elapsed().as_nanos() as u64,
+            boot_instant.elapsed().as_nanos() as u64,
             "ui".into(),
             payload,
         );
-        let _ = state.journal_sender.send(journal_entry);
+        let _ = journal.send(journal_entry);
     }
 
     Ok(response)
@@ -128,6 +156,7 @@ fn pal_response(
     ExecuteActionResponse {
         action_id: action_id.to_string(),
         acknowledged: true,
+        success: result.success,
         title: title.to_string(),
         category: category.to_string(),
         detail: if result.success {
@@ -174,6 +203,7 @@ fn finalize(
             Ok(ExecuteActionResponse {
                 action_id: action_id.to_string(),
                 acknowledged: true,
+                success,
                 title: title.to_string(),
                 category: category.to_string(),
                 detail: if success {
@@ -203,6 +233,7 @@ fn execute_sys_command(action_id: &str) -> Result<ExecuteActionResponse, String>
             Ok(ExecuteActionResponse {
                 action_id: action_id.to_string(),
                 acknowledged: true,
+                success: r.success,
                 title: "Clipboard Contents".into(),
                 category: "System".into(),
                 detail,
@@ -219,6 +250,7 @@ fn execute_sys_command(action_id: &str) -> Result<ExecuteActionResponse, String>
             Ok(ExecuteActionResponse {
                 action_id: action_id.to_string(),
                 acknowledged: true,
+                success: r.success,
                 title: "Running Applications".into(),
                 category: "System".into(),
                 detail,
@@ -318,11 +350,34 @@ fn sys_dnd(action_id: &str) -> Result<ExecuteActionResponse, String> {
 
 fn sys_empty_trash(action_id: &str) -> Result<ExecuteActionResponse, String> {
     #[cfg(target_os = "macos")]
-    return execute_argv(
-        "osascript",
-        &["-e", r#"tell application "Finder" to empty trash"#],
-        action_id, "Empty Trash", "System",
-    );
+    {
+        // Finder's `empty trash` AppleScript command raises "The operation
+        // can't be completed. (-128)" whenever the Trash is already empty —
+        // a longstanding, benign Finder quirk, not a real failure (verified:
+        // emptying a populated Trash exits 0; emptying an already-empty one
+        // always returns -128 regardless of permissions). Check the count
+        // first so an empty Trash reads as success instead of a scary error.
+        let count = Command::new("osascript")
+            .args(["-e", r#"tell application "Finder" to count items in trash"#])
+            .output()
+            .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string());
+        if count.ok().as_deref() == Some("0") {
+            return Ok(ExecuteActionResponse {
+                action_id: action_id.to_string(),
+                acknowledged: true,
+                success: true,
+                title: "Empty Trash".to_string(),
+                category: "System".to_string(),
+                detail: "✓ Trash is already empty".to_string(),
+                backend: "os-automation".into(),
+            });
+        }
+        return execute_argv(
+            "osascript",
+            &["-e", r#"tell application "Finder" to empty trash"#],
+            action_id, "Empty Trash", "System",
+        );
+    }
     #[cfg(target_os = "linux")]
     return execute_argv("gio", &["trash", "--empty"], action_id, "Empty Trash", "System");
     #[cfg(target_os = "windows")]
@@ -428,6 +483,7 @@ fn sys_system_info(action_id: &str) -> Result<ExecuteActionResponse, String> {
         return Ok(ExecuteActionResponse {
             action_id: action_id.to_string(),
             acknowledged: true,
+            success: true,
             title: "System Information".into(),
             category: "System".into(),
             detail: output,
@@ -443,6 +499,7 @@ fn sys_system_info(action_id: &str) -> Result<ExecuteActionResponse, String> {
         return Ok(ExecuteActionResponse {
             action_id: action_id.to_string(),
             acknowledged: true,
+            success: true,
             title: "System Information".into(),
             category: "System".into(),
             detail: output,
@@ -459,11 +516,18 @@ fn open_terminal(cmd: &str, action_id: &str) -> Result<ExecuteActionResponse, St
     return execute_argv(
         "osascript",
         &[
+            // Each `-e` becomes one line of the compiled script, but a
+            // `do script` statement split across `-e` boundaries *inside* a
+            // `tell application "Terminal" ... end tell` block reliably
+            // fails to compile ("Expected end of line but found "script"."),
+            // even though the identical text run from a real .applescript
+            // file compiles fine — an osascript `-e`-joining quirk, not an
+            // AppleScript language issue. The single-line `tell ... to do
+            // script` form sidesteps it entirely (verified against the
+            // multi-line block, which fails 100% of the time here).
             "-e", "on run argv",
-            "-e", "tell application \"Terminal\"",
-            "-e", "do script (item 1 of argv)",
-            "-e", "activate",
-            "-e", "end tell",
+            "-e", "tell application \"Terminal\" to do script (item 1 of argv)",
+            "-e", "tell application \"Terminal\" to activate",
             "-e", "end run",
             "--", cmd,
         ],

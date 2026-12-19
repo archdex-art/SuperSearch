@@ -10,6 +10,7 @@ use tauri::command;
 
 use super::system_search;
 use crate::state::AppState;
+use supersearch_runtime::agent::AgentController;
 use supersearch_runtime::extension::{ExtensionAction, ExtensionRegistry};
 
 /// A single search result item.
@@ -30,6 +31,12 @@ pub struct SearchResult {
     pub score: f64,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub action: Option<ExtensionAction>,
+    /// True when the result is a JS extension that must be launched via the V8
+    /// isolate (`launch_extension`) rather than `execute_extension_action`.
+    #[serde(default)]
+    pub is_js: bool,
+    pub home_section: Option<String>,
+    pub icon_path: Option<String>,
 }
 
 /// Execute a unified search query across all indexes.
@@ -38,12 +45,47 @@ pub struct SearchResult {
 /// 1. Application bundles (/Applications, ~/Applications, /System/Applications)
 /// 2. Files via Spotlight (mdfind)
 /// 3. Built-in system commands
+///
+/// The pipeline below spawns blocking OS work (`mdfind`, extension
+/// subprocesses). It runs on a dedicated blocking thread via `spawn_blocking`
+/// rather than inline on the IPC caller's thread — a plain (non-`async`) Tauri
+/// command executes its body synchronously on whatever thread delivers the
+/// IPC message, which on macOS is the WKWebView's main thread. Since this
+/// command fires on (debounced) every keystroke, running `mdfind` inline
+/// froze the entire window — no typing, no animation, unresponsive hotkeys —
+/// for as long as each search took.
 #[command]
-pub fn search_query(
+pub async fn search_query(
     query: String,
     state: tauri::State<'_, AppState>,
     registry: tauri::State<'_, Arc<ExtensionRegistry>>,
-) -> Vec<SearchResult> {
+    launcher: tauri::State<'_, Arc<crate::launcher::LauncherStore>>,
+) -> Result<Vec<SearchResult>, String> {
+    let agent = state.agent.clone();
+    let registry = registry.inner().clone();
+    let snapshot = launcher.snapshot();
+    tokio::task::spawn_blocking(move || {
+        let q = query.trim().to_lowercase();
+        if q.is_empty() {
+            system_search::refresh_applications();
+            return super::launcher::home_results(&snapshot);
+        }
+        let alias_id = snapshot.document.records.values().find(|r| r.alias.as_deref() == Some(q.as_str())).map(|r| r.id.clone());
+        let mut results = run_search(query, &agent, &registry);
+        if let Some(id) = &alias_id {
+            if let Ok(row) = system_search::resolve_command(id) { results.push(row); }
+        }
+        super::launcher::rank_results(&mut results, alias_id.as_deref(), &snapshot);
+        results.truncate(12);
+        results
+    })
+        .await
+        .map_err(|e| format!("search task panicked: {e}"))
+}
+
+/// The actual (blocking, OS-touching) search pipeline. See `search_query`'s
+/// doc comment for why this is offloaded to a blocking thread.
+fn run_search(query: String, agent: &AgentController, registry: &ExtensionRegistry) -> Vec<SearchResult> {
     let q = query.trim();
 
     if q.is_empty() {
@@ -76,20 +118,20 @@ pub fn search_query(
         let title_lower = cmd.title.to_lowercase();
         let subtitle_lower = cmd.subtitle.to_lowercase();
 
-        if title_lower.contains(q) {
+        if title_lower.contains(&q_lower) {
             cmd.score = 0.85;
             results.push(cmd);
-        } else if subtitle_lower.contains(q) {
+        } else if subtitle_lower.contains(&q_lower) {
             cmd.score = 0.5;
             results.push(cmd);
-        } else if q.chars().all(|c| title_lower.contains(c)) {
+        } else if q_lower.chars().all(|c| title_lower.contains(c)) {
             cmd.score = 0.25;
             results.push(cmd);
         }
     }
 
     // 4. If it looks like a natural-language command, add an "Ask Agent" result.
-    if state.agent.is_agent_query(&query) {
+    if agent.is_agent_query(&query) {
         results.insert(0, SearchResult {
             id: format!("agent:{}", query),
             title: format!("⚡ {}", query),
@@ -109,7 +151,6 @@ pub fn search_query(
 
     // Sort by score descending.
     results.sort_by(|a, b| b.score.partial_cmp(&a.score).unwrap_or(std::cmp::Ordering::Equal));
-    results.truncate(12);
     results
 }
 
@@ -126,6 +167,7 @@ fn extension_hit_to_result(
     } else {
         0.8
     };
+    let is_js = hit.kind == supersearch_runtime::extension::ExtensionKind::Js;
     SearchResult {
         id: format!("ext:{}::{}", hit.extension_id, hit.title),
         title: hit.title,
@@ -134,6 +176,8 @@ fn extension_hit_to_result(
         icon: "🧩".into(),
         score,
         action: hit.action,
+        is_js,
+        ..Default::default()
     }
 }
 
@@ -194,7 +238,7 @@ fn command_prefix_result(q: &str) -> Option<SearchResult> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use supersearch_runtime::extension::ExtensionQueryHit;
+    use supersearch_runtime::extension::{ExtensionQueryHit, manifest::ExtensionKind};
 
     #[test]
     fn extension_hit_merges_as_ranked_routable_result() {
@@ -202,6 +246,7 @@ mod tests {
             extension_id: "spotify".into(),
             title: "Play Daft Punk".into(),
             subtitle: "Artist".into(),
+            kind: ExtensionKind::Script,
             action: Some(ExtensionAction::OpenUrl { url: "https://open.spotify.com/x".into() }),
         };
         let r = extension_hit_to_result("daft", hit);
@@ -217,6 +262,7 @@ mod tests {
             extension_id: "x".into(),
             title: "Unrelated".into(),
             subtitle: String::new(),
+            kind: ExtensionKind::Script,
             action: None,
         };
         assert!(extension_hit_to_result("zzz", other).score < r.score);
